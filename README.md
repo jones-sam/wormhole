@@ -1,0 +1,70 @@
+# wh
+
+Share files and folders from the command line through [wormhole.app](https://wormhole.app).
+`wh` packs them, encrypts them, uploads them, then prints the share link and copies it to
+your clipboard.
+
+This is an unofficial client. It isn't affiliated with Wormhole, and it uses the same API as
+the website, so it could stop working if that changes.
+
+## Install
+
+`wh` is a single Python script for Linux. It needs:
+
+- Python 3 with [`cryptography`](https://cryptography.io)
+- GNU `tar`
+- `gpg`, only for password protection
+- `wl-copy` or `xclip`, only for copying the link
+
+```sh
+git clone https://github.com/jones-sam/wormhole.git
+cd wormhole
+chmod +x wh.py
+mkdir -p ~/.local/bin
+ln -s "$PWD/wh.py" ~/.local/bin/wh   # ~/.local/bin must be on your PATH
+```
+
+On Arch, install the Python dependency with `sudo pacman -S python-cryptography`.
+
+## Use
+
+```sh
+wh report.pdf                       # one file, uploaded as is
+wh photos/                          # a folder, as photos.tar.gz
+wh photos/ notes.txt -n holiday     # several items in one tar, holiday.tar.gz
+wh photos/ -p                       # also encrypt the tar with a password
+wh photos/ -e 1h -l 5               # expire after 1 hour or 5 downloads
+```
+
+| Option | What it does |
+| --- | --- |
+| `-n`, `--name NAME` | Name for the tar; `.tar.gz` is added |
+| `-p`, `--password` | Encrypt the tar with a password, which you are prompted for |
+| `-e`, `--expire` | Link lifetime: `1h`, `2h`, `6h`, `12h` or `24h` |
+| `-l`, `--limit` | Maximum downloads: `1`, `5`, `10`, `20`, `50` or `100` |
+| `--no-copy` | Don't copy the link to the clipboard |
+
+Recipients open the link in a browser. If you used `-p`, they unpack the download with:
+
+```sh
+gpg -d holiday.tar.gz.gpg | tar -xz
+```
+
+## How it works
+
+1. Folders, multiple items, and anything with `-n` or `-p` are packed into a `.tar.gz`.
+   With `-p`, the tar is piped straight through `gpg` (AES-256), so the unencrypted tar is
+   never written to disk.
+2. `wh` generates a random 128-bit key and encrypts the file with AES-128-GCM
+   ([RFC 8188](https://www.rfc-editor.org/rfc/rfc8188)).
+3. It creates a room on wormhole.app and attaches an encrypted description of the file,
+   including its name and the hashes of its pieces.
+4. The encrypted pieces are uploaded directly to Wormhole's storage on Backblaze B2.
+5. The key goes in the link after the `#`. Browsers don't send that part to the server, so
+   Wormhole never receives the key.
+
+### Who can open a file
+
+Anyone with the full link can download the file and see its name. Without `-p`, they can
+open it too. With `-p`, they also need the password. Send it separately from the link, and
+make it a strong one, because someone who has the file can keep guessing offline.
