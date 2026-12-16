@@ -10,7 +10,11 @@ the website, so it could stop working if that changes.
 
 ## Install
 
-`wh` is a single Python script for Linux. It needs:
+`wh` is a single Python script for Linux and Windows.
+
+### Linux
+
+It needs:
 
 - Python 3 with [`cryptography`](https://cryptography.io)
 - GNU `tar`
@@ -26,6 +30,24 @@ ln -s "$PWD/wh.py" ~/.local/bin/wh   # ~/.local/bin must be on your PATH
 ```
 
 On Arch, install the Python dependency with `sudo pacman -S python-cryptography`.
+
+### Windows
+
+You need [Python](https://www.python.org/downloads/) 3.12 or newer. In PowerShell:
+
+```powershell
+py -m pip install cryptography
+git clone https://github.com/jones-sam/wormhole.git
+cd wormhole
+# add this folder to your PATH, then open a new terminal
+[Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path", "User") + ";$PWD", "User")
+```
+
+`wh` then works in PowerShell and Command Prompt, through `wh.cmd`. For password-protected files,
+also install [Gpg4win](https://www.gpg4win.org). Nothing else is needed.
+
+Characters that Windows doesn't allow in file names are replaced by `_` when receiving. Stop a
+transfer with Ctrl-C: closing the window can leave the link behind until it expires.
 
 ## Send
 

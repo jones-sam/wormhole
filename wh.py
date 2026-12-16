@@ -5,8 +5,8 @@ send:     wh <folder-or-file>... [-n NAME] [-z] [-a] [-p] [-e 1h|2h|6h|12h|24h]
              [-l 1|5|10|20|50|100] [--no-copy] [--split] [-v]
 receive:  wh            (then paste the link)
           wh '<link>' [-d FOLDER] [--raw] [-v]
-needs:    python-cryptography (pacman -S python-cryptography), tar, wl-clipboard or xclip,
-          gpg (only for password-protected files)
+needs:    python-cryptography (pacman -S python-cryptography, or pip install cryptography),
+          gpg (only for password-protected files); on Linux also tar, wl-clipboard or xclip
 
 Sending tars folders (a single file goes as is), uploads, prints the share link and copies
 it to the clipboard. -z makes a zip instead of a tar, and -a sends the files as they are,
@@ -32,7 +32,10 @@ Receiving derives the reader token from the link, then does the same in reverse.
 """
 import argparse
 import base64
+import contextlib
 import getpass
+import glob
+import gzip
 import hashlib
 import json
 import math
@@ -46,6 +49,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -54,7 +58,7 @@ import urllib.error
 import urllib.request
 import zipfile
 import zlib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -77,18 +81,38 @@ MAX_CLOUD = int(os.environ.get("WH_MAX_SIZE", 5.5e9))  # most the server stores 
 PART = MAX_CLOUD * 10 // 11  # 5 GB, leaves room for the encryption overhead
 SITE_MAX = 10e9              # the website's own limit, above MAX_CLOUD it is peer-to-peer
 REPO = "https://github.com/jones-sam/wormhole"
+WINDOWS = os.name == "nt"
+# other systems have a different tar or none, so there Python does it
+GNU_TAR = sys.platform.startswith("linux") and not os.environ.get("WH_PYTHON_TAR")
 INDEX_MAGIC = "wh split file, version 1"
 
 LINK = re.compile(r"(?:https?://)?(?:www\.)?wormhole\.app/([\w-]+)/?(?:#([\w-]*)=*)?", re.ASCII)
 TAR_NAME = re.compile(r"\.(tar(\.\w+)?|tgz|tbz2?|txz|tzst)$", re.IGNORECASE)
+# names that mean a device on Windows, whatever the extension
+RESERVED = re.compile(r"con|prn|aux|nul|conin\$|conout\$|(com|lpt)[0-9¹²³]", re.IGNORECASE)
 GPG_NAME = re.compile(r"\.(gpg|pgp|asc)$", re.IGNORECASE)
 
 
 # ---------- output: everything for people goes to stderr, only results to stdout ----------
 
+def is_terminal():
+    """Whether stderr is a terminal that understands escape codes."""
+    if not sys.stderr.isatty() or os.environ.get("TERM") == "dumb":
+        return False
+    if WINDOWS:  # older consoles need them switched on
+        import ctypes
+        from ctypes import wintypes
+        kernel32, mode = ctypes.windll.kernel32, wintypes.DWORD()
+        kernel32.GetStdHandle.restype = wintypes.HANDLE
+        handle = wintypes.HANDLE(kernel32.GetStdHandle(-12))
+        return bool(kernel32.GetConsoleMode(handle, ctypes.byref(mode))
+                    and kernel32.SetConsoleMode(handle, mode.value | 4))
+    return True
+
+
 VERBOSE = False
-COLOR = (sys.stderr.isatty() and not os.environ.get("NO_COLOR")
-         and os.environ.get("TERM") != "dumb")
+TERMINAL = is_terminal()
+COLOR = TERMINAL and not os.environ.get("NO_COLOR")
 BOLD, DIM, RED, GREEN, YELLOW, CYAN = "1", "2", "31", "32", "33", "36"
 
 
@@ -195,7 +219,7 @@ class Bar:
         self.verb, self.total, self.passing = verb, max(total, 1), passing
         self.count, self.start, self.drawn = 0, time.monotonic(), 0
         self.lock = threading.Lock()
-        self.tty = sys.stderr.isatty()
+        self.tty = TERMINAL
 
     def __enter__(self):
         if not self.passing:
@@ -256,6 +280,13 @@ def ask(prompt):
         return input().strip()
     except (EOFError, KeyboardInterrupt):
         sys.exit("\nwh: cancelled")
+
+
+def result(future):
+    """future.result(), but Ctrl-C also works during it on Windows."""
+    while not wait([future], timeout=0.5).done:
+        pass
+    return future.result()
 
 
 def hkdf(key: bytes, salt: bytes, info: bytes, n: int) -> bytes:
@@ -546,9 +577,9 @@ def upload(path, name, lifetime=None, max_downloads=None, start=0, size=None, on
                 for i, p in enumerate(pieces(encrypted(), plen)):
                     batch.append(pool.submit(put, i, p))
                     if len(batch) >= PARALLEL * 2:  # keep memory bounded
-                        batch.pop(0).result()
+                        result(batch.pop(0))
                 for f in batch:
-                    f.result()
+                    result(f)
             except BaseException:
                 pool.shutdown(wait=False, cancel_futures=True)
                 raise
@@ -609,7 +640,9 @@ def use_website(sources, packed):
     log(f"\ndrop this on {style(SITE, BOLD, CYAN)} and keep the page open until the download has finished:")
     for src in sources:
         log(f"  {src}")
-    if shutil.which("xdg-open"):
+    if WINDOWS:
+        os.startfile(SITE)
+    elif shutil.which("xdg-open"):
         subprocess.run(["xdg-open", SITE], check=False,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -730,7 +763,13 @@ def parse_link(text):
 
 def safe_part(raw: bytes) -> str:
     """One component of a sender-chosen path, made safe to create and to print."""
-    part = "".join(c if c.isprintable() and c != "/" else "_" for c in raw.decode(errors="replace"))
+    bad = '/\\<>:"|?*' if WINDOWS else "/"
+    part = "".join(c if c.isprintable() and c not in bad else "_"
+                   for c in raw.decode(errors="replace"))
+    if WINDOWS:
+        part = part.rstrip(". ")  # Windows drops these
+        if RESERVED.fullmatch(part.split(".")[0].rstrip()):
+            part = "_" + part
     return "_" if part in ("", ".", "..") else part
 
 
@@ -819,7 +858,7 @@ def download(rid, master, folder, into=None):
                 following += 1
             if not batch:
                 raise ValueError("file is cut short")
-            data = batch.pop(0).result()
+            data = result(batch.pop(0))
             bar.add(len(data))
             buf.extend(data)
         out = bytes(buf[:n])
@@ -876,18 +915,51 @@ def decrypt(path, target, kind):
         if not pw:
             return False
         step("decrypting…")
-        r = password_pipe(pw)
-        res = subprocess.run(cmd + GPG_PASSWORD + ["--passphrase-fd", str(r), "--decrypt", path],
-                             pass_fds=(r,), capture_output=True)
-        os.close(r)
+        res = subprocess.run(cmd + GPG_PASSWORD + ["--decrypt", path],
+                             input=pw.encode() + b"\n", capture_output=True)
         if res.returncode == 0:
             return True
         err = res.stderr.decode(errors="replace").strip()
         warn("wrong password, try again" if "Bad session key" in err else err)
 
 
+TAR_ERRORS = (tarfile.TarError, OSError, EOFError, ValueError, zlib.error)
+
+
+def untar(path, folder):
+    """Unpack a tar into folder, never outside it. False if that didn't work out."""
+    if GNU_TAR:
+        return subprocess.run(["tar", "-xf", path, "-C", folder, "--no-same-owner",
+                               "--no-same-permissions"]).returncode == 0
+    if not hasattr(tarfile, "data_filter"):
+        warn("unpacking tars safely needs a newer Python")
+        return False
+
+    def check(member, dest):
+        try:
+            return tarfile.data_filter(member, dest)
+        except (tarfile.AbsoluteLinkError, tarfile.LinkOutsideDestinationError,
+                tarfile.SpecialFileError) as e:
+            warn(f"leaving out {safe_part(os.fsencode(member.name))}: {type(e).__name__}")
+            return None
+
+    try:
+        with tarfile.open(path) as t:
+            t.extractall(folder, filter=check)
+        return True
+    except TAR_ERRORS as e:
+        warn(e)
+        return False
+
+
 def is_tar(path):
     """Whether tar can read it and finds something inside (compression is detected)."""
+    if not GNU_TAR:
+        try:
+            with tarfile.open(path) as t:
+                return t.next() is not None
+        except TAR_ERRORS:
+            return False
     res = subprocess.run(["tar", "-tf", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     return res.returncode == 0 and bool(res.stdout)
 
@@ -943,11 +1015,9 @@ def unpack(path, tmp):
     if (encrypted or TAR_NAME.search(path)) and is_tar(path):
         step(f"unpacking {os.path.basename(path)}…")
         folder = tempfile.mkdtemp(dir=tmp)
-        # tar itself refuses to write outside the folder it unpacks into
-        res = subprocess.run(["tar", "-xf", path, "-C", folder, "--no-same-owner",
-                              "--no-same-permissions"])
+        unpacked = untar(path, folder)
         os.chmod(folder, 0o700)  # a "." entry in the tar can change this
-        if res.returncode == 0:
+        if unpacked:
             return [os.path.join(folder, n) for n in sorted(os.listdir(folder))]
         warn("unpacking failed, keeping the tar")
     elif is_zip(path, encrypted):
@@ -1069,15 +1139,10 @@ def receive(rid, master, raw=False, into=None):
 
 # ---------- packing ----------
 
-# The password goes to gpg over a pipe, so it never shows up in the process list.
-GPG_PASSWORD = ["--batch", "--no-symkey-cache", "--pinentry-mode", "loopback"]
-
-
-def password_pipe(password):
-    r, w = os.pipe()
-    with open(w, "wb") as f:
-        f.write(password.encode() + b"\n")
-    return r
+# gpg reads the password from stdin, up to the first newline, so it never shows up in the
+# process list. When encrypting, the data follows it.
+GPG_PASSWORD = ["--batch", "--no-symkey-cache", "--pinentry-mode", "loopback",
+                "--passphrase-fd", "0"]
 
 
 def archive_name(name, ext):
@@ -1124,7 +1189,7 @@ def walk(sources):
     the file they point to, because not every system has them."""
     def check(path, name):
         if os.path.isfile(path) or os.path.isdir(path) and not os.path.islink(path):
-            yield path, name
+            yield path, name.replace(os.sep, "/")
         else:
             warn(f"leaving out {safe_part(os.fsencode(os.path.basename(path)))}: "
                  "this kind of file or link can only be sent in a tar")
@@ -1150,6 +1215,15 @@ def write_zip(sources, out):
             z.write(path, name)
 
 
+def write_tar(sources, out):
+    """tar.gz sources into the path or pipe out, without needing a tar program."""
+    with open(out, "wb") if isinstance(out, str) else contextlib.nullcontext(out) as f, \
+            gzip.GzipFile("", "wb", compresslevel=6, fileobj=f) as z, \
+            tarfile.open(fileobj=z, mode="w|") as t:
+        for src in sources:
+            t.add(src, os.path.basename(src))
+
+
 def pack(sources, target, password=None, as_zip=False):
     """Write a tar or zip of sources to target, piped through gpg if a password is given."""
     tar = ["tar", "-czf", "-" if password else target]
@@ -1157,11 +1231,11 @@ def pack(sources, target, password=None, as_zip=False):
         tar += ["-C", os.path.dirname(src), "--add-file=" + os.path.basename(src)]
 
     def write(out):  # out is a path or a pipe
-        if as_zip:
+        if as_zip or not GNU_TAR:
             try:
-                write_zip(sources, out)
+                (write_zip if as_zip else write_tar)(sources, out)
                 return True
-            except (OSError, ValueError) as e:
+            except (OSError, ValueError, tarfile.TarError) as e:
                 warn(e)
                 return False
         detail(shlex.join(tar))
@@ -1173,15 +1247,16 @@ def pack(sources, target, password=None, as_zip=False):
         return
 
     # piped straight into gpg, so the unencrypted archive is never written to disk
-    r = password_pipe(password)
     gpg = subprocess.Popen(
-        ["gpg", "--quiet", "--yes", *GPG_PASSWORD, "--passphrase-fd", str(r),
+        ["gpg", "--quiet", "--yes", *GPG_PASSWORD,
          "--cipher-algo", "AES256", "--s2k-digest-algo", "SHA512", "--s2k-count", "65011712",
          "--compress-algo", "none", "--output", target, "--symmetric"],
-        stdin=subprocess.PIPE, pass_fds=(r,))
-    os.close(r)
-    packed = write(gpg.stdin)
+        stdin=subprocess.PIPE)
+    packed = False
     try:
+        gpg.stdin.write(password.encode() + b"\n")
+        gpg.stdin.flush()
+        packed = write(gpg.stdin)
         gpg.stdin.close()
     except OSError:
         packed = False  # gpg stopped early
@@ -1210,7 +1285,7 @@ def describe(sources):
 
 
 def copy_to_clipboard(text):
-    for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"]):
+    for cmd in (["clip"],) if WINDOWS else (["wl-copy"], ["xclip", "-selection", "clipboard"]):
         if shutil.which(cmd[0]):
             subprocess.run(cmd, input=text.encode(), check=False)
             return True
@@ -1277,6 +1352,9 @@ def main():
     if a.as_is and (a.name is not None or a.zip or a.password or a.split):
         ap.error("-n, -z, -p and --split need a tar or zip, so they don't go with -a")
 
+    if WINDOWS:  # its shells leave wildcards to the program
+        a.paths = [m for p in a.paths
+                   for m in (not os.path.exists(p) and sorted(glob.glob(p)) or [p])]
     sources = resolve_sources(a.paths)
     first = os.path.basename(sources[0])
     as_zip = a.zip or (a.name or "").lower().endswith(".zip")
@@ -1358,9 +1436,11 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")  # for names the encoding can't show
     # closing the terminal or being killed should clean up like Ctrl-C does
-    for sig in (signal.SIGHUP, signal.SIGTERM):
-        if signal.getsignal(sig) == signal.SIG_DFL:  # leaves nohup alone
+    for name in ("SIGHUP", "SIGTERM", "SIGBREAK"):  # not every system has them all
+        sig = getattr(signal, name, None)
+        if sig and signal.getsignal(sig) == signal.SIG_DFL:  # leaves nohup alone
             signal.signal(sig, lambda *_: sys.exit("\nwh: stopped"))
     try:
         main()
