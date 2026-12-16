@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
 """wh: send and receive files and folders through wormhole.app, end-to-end encrypted.
 
-send:     wh <folder-or-file>... [-n NAME] [-z] [-u] [-p] [-e 1h|2h|6h|12h|24h]
-             [-l 1|5|10|20|50|100] [--no-copy] [--split]
+send:     wh <folder-or-file>... [-n NAME] [-z] [-a] [-p] [-e 1h|2h|6h|12h|24h]
+             [-l 1|5|10|20|50|100] [--no-copy] [--split] [-v]
 receive:  wh            (then paste the link)
-          wh '<link>' [--raw]
+          wh '<link>' [-d FOLDER] [--raw] [-v]
 needs:    python-cryptography (pacman -S python-cryptography), tar, wl-clipboard or xclip,
           gpg (only for password-protected files)
 
 Sending tars folders (a single file goes as is), uploads, prints the share link and copies
-it to the clipboard. -z makes a zip instead of a tar and -u leaves out the compression. With
--p the tar or zip is also encrypted with a password (gpg, AES-256), so the link alone is not
+it to the clipboard. -z makes a zip instead of a tar, and -a sends the files as they are,
+without packing them into anything. With -p the tar or zip is also encrypted with a password (gpg, AES-256), so the link alone is not
 enough to open it.
 
-Receiving saves into the current folder. Tars and zips are unpacked and gpg files decrypted,
+The link works as soon as the upload starts: whoever opens it waits until it is complete.
+
+Receiving saves into the current folder, or the one given with -d. Tars and zips are unpacked and gpg files decrypted,
 asking for the password, whether or not they were made with this script. Nothing is overwritten.
 
 Wormhole stores at most 5.5 GB per link. Anything bigger is split, after asking, into
@@ -39,12 +41,15 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 import zipfile
@@ -79,8 +84,161 @@ TAR_NAME = re.compile(r"\.(tar(\.\w+)?|tgz|tbz2?|txz|tzst)$", re.IGNORECASE)
 GPG_NAME = re.compile(r"\.(gpg|pgp|asc)$", re.IGNORECASE)
 
 
+# ---------- output: everything for people goes to stderr, only results to stdout ----------
+
+VERBOSE = False
+COLOR = (sys.stderr.isatty() and not os.environ.get("NO_COLOR")
+         and os.environ.get("TERM") != "dumb")
+BOLD, DIM, RED, GREEN, YELLOW, CYAN = "1", "2", "31", "32", "33", "36"
+
+
+def style(text, *codes):
+    return f"\033[{';'.join(codes)}m{text}\033[0m" if COLOR and text else str(text)
+
+
 def log(*a):
-    print(*a, file=sys.stderr, flush=True)
+    try:
+        if Bar.active:
+            print("\r\033[K", end="", file=sys.stderr)
+        print(*a, file=sys.stderr, flush=True)
+    except OSError:
+        pass  # the terminal was closed, cleaning up still has to go on
+
+
+def step(text):
+    log(style("•", CYAN), text)
+
+
+def done(text):
+    log(style("✓", GREEN, BOLD), text)
+
+
+def warn(text):
+    log(style("!", YELLOW, BOLD), text)
+
+
+def detail(text):
+    """Only shown with --verbose."""
+    if VERBOSE:
+        log(style(f"  {text}", DIM))
+
+
+def human(n):
+    return (f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{n / 1e6:.1f} MB" if n >= 1e5
+            else f"{n / 1e3:.1f} KB" if n >= 1e3 else f"{n} bytes")
+
+
+def plural(n, word):
+    return f"{n:,} {word}" + ("" if n == 1 else "s")
+
+
+def expiry(when):
+    """For example "in 24 hours (Thu 15:08)"."""
+    minutes = max(0, round((when - time.time()) / 60))
+    span = plural(round(minutes / 60), "hour") if minutes >= 60 else plural(minutes, "minute")
+    return f"in {span} ({time.strftime('%a %H:%M', time.localtime(when))})"
+
+
+def columns():
+    try:
+        return os.get_terminal_size(sys.stderr.fileno()).columns or 80
+    except (OSError, ValueError):
+        return 80
+
+
+def cells(text):
+    """How many columns text takes up in a terminal."""
+    return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF"
+               else 1 for c in text)
+
+
+def shorten(text, width):
+    if cells(text) <= width:
+        return text
+    while text and cells(text) >= width:
+        text = text[:-1]
+    return text + "…"
+
+
+def box(title, rows, link=None, color=CYAN):
+    """A frame with (label, value) rows, and the link standing out at the top."""
+    room = columns() - 6
+    pad = max((len(label) for label, _ in rows), default=0) + 2
+    lines = [(link, style(link, BOLD, color)), ("", "")] if link else []
+    for label, value in rows:
+        value = shorten(value, max(room - pad, 10))
+        lines.append((f"{label:{pad}}{value}", style(f"{label:{pad}}", DIM) + value))
+    title = shorten(title, max(room - 2, 10))
+    width = max([cells(plain) for plain, _ in lines] + [cells(title) + 2])
+    edge = "│" if width <= room else ""  # too narrow: no sides, so the link stays in one piece
+    width = min(width, max(room, 0))
+
+    def line(plain="", shown=""):
+        fill = " " * (width - cells(plain))
+        return f"{style(edge, color)}  {shown}{fill}  {style(edge, color)}" if edge else shown
+
+    top = f"╭─ {title} " + "─" * (width + 1 - cells(title)) + "╮"
+    log()
+    log(style("╭─ ", color) + style(title, BOLD) + style(top[len(title) + 3:], color))
+    for plain, shown in [("", ""), *lines, ("", "")]:
+        log(line(plain, shown))
+    log(style("╰" + "─" * (width + 4) + "╯", color))
+    log()
+
+
+class Bar:
+    """A progress bar, only drawn on a terminal. A passing one shows up if the work takes a
+    moment, and is wiped when done."""
+    active = None
+
+    def __init__(self, verb, total, passing=False):
+        self.verb, self.total, self.passing = verb, max(total, 1), passing
+        self.count, self.start, self.drawn = 0, time.monotonic(), 0
+        self.lock = threading.Lock()
+        self.tty = sys.stderr.isatty()
+
+    def __enter__(self):
+        if not self.passing:
+            self.draw()
+        return self
+
+    def add(self, n):
+        with self.lock:
+            self.count += n
+            now = time.monotonic()
+            if now - self.drawn > 0.1 and (not self.passing or now - self.start > 0.5):
+                self.draw()
+
+    def draw(self, end=""):
+        if not self.tty:
+            return
+        took = max(time.monotonic() - self.start, 0.001)
+        share = min(self.count / self.total, 1)
+        speed = self.count / took
+        info = f" {share * 100:3.0f}%  {human(self.count)} of {human(self.total)}"
+        if end:
+            info += f"  in {took:.0f}s" if took >= 1 else ""
+        elif self.count and took > 1:
+            left = round((self.total - self.count) / speed)
+            info += f"  {human(int(speed))}/s  {left // 60}:{left % 60:02d} left"
+        size = min(30, columns() - len(self.verb) - len(info) - 4)
+        full = round(size * share)
+        bar = style("━" * full, GREEN) + style("━" * (size - full), DIM) if size >= 5 else ""
+        try:
+            print(f"\r\033[K  {self.verb} {bar}{info}", end=end, file=sys.stderr, flush=True)
+        except OSError:
+            return
+        self.drawn = time.monotonic()
+        Bar.active = self
+
+    def __exit__(self, *_):
+        with self.lock:
+            if self.passing:
+                if Bar.active:
+                    print("\r\033[K", end="", file=sys.stderr, flush=True)
+            else:
+                self.draw("\n")
+            Bar.active = None
 
 
 def b64(b: bytes) -> str:
@@ -91,10 +249,6 @@ def b64url(b: bytes) -> str:
     return base64.urlsafe_b64encode(b).decode().rstrip("=")
 
 
-def human(n):
-    return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{n / 1e6:.1f} MB"
-
-
 def ask(prompt):
     """Like input(), but prompts on stderr so stdout only ever has results."""
     print(prompt, end="", file=sys.stderr, flush=True)
@@ -102,11 +256,6 @@ def ask(prompt):
         return input().strip()
     except (EOFError, KeyboardInterrupt):
         sys.exit("\nwh: cancelled")
-
-
-def progress(verb, done, total):
-    print(f"\r{verb} {done * 100 // max(total, 1):3d}%  {done / 1e6:.1f}/{total / 1e6:.1f} MB",
-          end="", file=sys.stderr, flush=True)
 
 
 def hkdf(key: bytes, salt: bytes, info: bytes, n: int) -> bytes:
@@ -167,9 +316,10 @@ def ece_decrypt(read, enc_len: int, master: bytes, out):
         seq += 1
 
 
-def pieces(path, master, salt, plen, start=0, size=None):
+def pieces(chunks, plen):
+    """Regroup chunks of bytes into pieces of plen bytes."""
     buf = bytearray()
-    for chunk in ece_stream(path, master, salt, start, size):
+    for chunk in chunks:
         buf += chunk
         while len(buf) >= plen:
             yield bytes(buf[:plen])
@@ -218,9 +368,16 @@ def bdecode(b: bytes):
     return item(0)[0]
 
 
-def build_torrent(name, enc_len, plen, hashes, nonce_hex, created):
-    info = {"length": enc_len, "name": name, "nonce": nonce_hex,
+def build_torrent(name, lengths, plen, hashes, nonce_hex, created, paths=None):
+    """lengths are the encrypted sizes. paths is only for several files: a list of parts each."""
+    info = {"name": os.fsencode(name), "nonce": nonce_hex,
             "piece length": plen, "pieces": b"".join(hashes), "private": 1}
+    if paths:
+        info["name"] = "torrent"  # the website takes this off again
+        info["files"] = [{"length": n, "path": [os.fsencode(part) for part in parts]}
+                         for n, parts in zip(lengths, paths)]
+    else:
+        info["length"] = lengths[0]
     announce = b"wss://wormhole.app/websocket"
     torrent = {"announce": announce, "announce-list": [[announce]],
                "created by": "WebTorrent/0108", "creation date": created,
@@ -263,42 +420,78 @@ def request(url, method="GET", body=None, headers=None, raw=False, retries=3,
     for attempt in range(1, retries + 1):
         try:
             req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+            began = time.monotonic()
             with urllib.request.urlopen(req, timeout=120) as r:
                 out = r.read()
+                detail(f"{method} {url} -> {r.status}, {time.monotonic() - began:.2f}s")
                 return json.loads(out) if out and not raw else out
         except urllib.error.HTTPError as e:
             msg = e.read().decode(errors="replace")[:300]
+            detail(f"{method} {url} -> {e.code} {msg}")
             if e.code in (errors or {}):
                 raise RequestFailed(f"wh: {errors[e.code]}")
             if e.code < 500 or attempt == retries:
                 raise RequestFailed(f"wh: {method} {url} -> HTTP {e.code}: {msg}")
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            detail(f"{method} {url} failed: {e}")
             if attempt == retries:
                 raise RequestFailed(f"wh: {method} {url} failed: {e}")
         time.sleep(0.5 * 2 ** (attempt - 1))
 
 
-def needs_split(size):
-    enc_len = encrypted_size(size)
+def too_big(enc_len):
     plen = piece_length(enc_len)
     return math.ceil(enc_len / plen) * plen > MAX_CLOUD  # how the website counts it
 
 
-def upload(path, name, lifetime=None, max_downloads=None, start=0, size=None):
-    """Upload a file, or size bytes of it from start, and return the link."""
-    if size is None:
-        size = os.path.getsize(path)
-    enc_len = encrypted_size(size)
+def keep_online(url, auth, stop):
+    """Tell the server every 30 seconds that the sender is still there, like the website."""
+    while True:
+        try:
+            request(url, "PATCH", headers=auth, retries=1)
+        except RequestFailed:
+            pass  # only a status, never worth stopping an upload for
+        if stop.wait(30):
+            return
+
+
+def needs_split(size):
+    return too_big(encrypted_size(size))
+
+
+def upload(path, name, lifetime=None, max_downloads=None, start=0, size=None, on_ready=None,
+           files=None):
+    """Upload a file, or size bytes of it from start, and return the link.
+    files is for sending several as they are instead: a list of (path, name with folders).
+    on_ready gets the link as soon as it can be shared, before the upload itself, and a dict
+    with when it expires and how many downloads it allows."""
+    if files:
+        sources = [(f, 0, os.path.getsize(f), secrets.token_bytes(16)) for f, _ in files]
+    else:
+        size = os.path.getsize(path) if size is None else size
+        sources = [(path, start, size, secrets.token_bytes(16))]
+    size = sum(n for _, _, n, _ in sources)
+    lengths = [encrypted_size(n) for _, _, n, _ in sources]
+    enc_len = sum(lengths)
     plen = piece_length(enc_len)
     master = secrets.token_bytes(16)   # goes in the URL fragment only
-    ece_salt = secrets.token_bytes(16)
     room_salt = secrets.token_bytes(16)
 
+    def encrypted():
+        """All files in a row, each encrypted by itself. The same bytes every time."""
+        for f, begin, n, salt in sources:
+            yield from ece_stream(f, master, salt, begin, n)
+
     # pass 1: hash encrypted pieces (streamed, nothing kept in memory)
-    log(f"encrypting {name} ({human(size)})…")
-    hashes = [hashlib.sha1(p).digest() for p in pieces(path, master, ece_salt, plen, start, size)]
-    torrent, info_hash = build_torrent(name, enc_len, plen, hashes,
-                                       secrets.token_hex(16), int(time.time()))
+    step(f"encrypting {name} ({human(size)})…")
+    hashes = []
+    with Bar("encrypting", enc_len, passing=True) as bar:
+        for p in pieces(encrypted(), plen):
+            hashes.append(hashlib.sha1(p).digest())
+            bar.add(len(p))
+    detail(f"{plural(len(hashes), 'piece')} of up to {human(plen)}")
+    torrent, info_hash = build_torrent(name, lengths, plen, hashes, secrets.token_hex(16),
+                                       int(time.time()), [n.split("/") for _, n in files or []])
 
     room_req = {"readerToken": b64(hkdf(master, room_salt, b"authentication", 16)),
                 "salt": b64(room_salt)}
@@ -306,54 +499,72 @@ def upload(path, name, lifetime=None, max_downloads=None, start=0, size=None):
     rid = room["id"]
     auth = {"Authorization": "Bearer sync-v1 " + b64(base64.b64decode(room["writerToken"]))}
 
-    request(f"{API}/room/{rid}/uploader-online", "PATCH", headers=auth)
-    # expiry and download limit can't be set at creation, they have their own endpoint
-    for key, value in (("lifetime", lifetime), ("maxDownloads", max_downloads)):
-        if value:
-            request(f"{API}/room/{rid}/expiration", "PATCH", {key: value}, headers=auth)
-    request(f"{API}/room/{rid}", "PATCH", {
-        "infoHash": info_hash,
-        "encryptedTorrentFile": b64(encrypt_meta(master, room_salt, torrent)),
-        "multiFile": False,
-        "sizeMb": round_size_mb(enc_len),
-    }, headers={**auth, "Accept": "application/json",
-                "Origin": SITE, "Referer": SITE + "/"})
+    link = f"{SITE}/{rid}#{b64url(master)}"
+    stop = threading.Event()
+    threading.Thread(target=keep_online, daemon=True,
+                     args=(f"{API}/room/{rid}/uploader-online", auth, stop)).start()
+    try:
+        # expiry and download limit can't be set at creation, they have their own endpoint
+        for key, value in (("lifetime", lifetime), ("maxDownloads", max_downloads)):
+            if value:
+                request(f"{API}/room/{rid}/expiration", "PATCH", {key: value}, headers=auth)
+        request(f"{API}/room/{rid}", "PATCH", {
+            "infoHash": info_hash,
+            "encryptedTorrentFile": b64(encrypt_meta(master, room_salt, torrent)),
+            "multiFile": len(sources) > 1,
+            "sizeMb": round_size_mb(enc_len),
+        }, headers={**auth, "Accept": "application/json",
+                    "Origin": SITE, "Referer": SITE + "/"})
+        if on_ready:
+            expires = (time.time() + lifetime if lifetime
+                       else room.get("expiresAtTimestampMs", 0) / 1000)
+            on_ready(link, {"expires": expires,
+                            "downloads": max_downloads or room.get("maxDownloads")})
 
-    tokens = []
-    while len(tokens) < len(hashes):
-        n = min(10, len(hashes) - len(tokens))
-        tokens += request(f"{API}/room/{rid}/b2/auth-upload", "POST",
-                          {"numTokens": n}, headers=auth)
+        tokens = []
+        while len(tokens) < len(hashes):
+            n = min(10, len(hashes) - len(tokens))
+            tokens += request(f"{API}/room/{rid}/b2/auth-upload", "POST",
+                              {"numTokens": n}, headers=auth)
 
-    # pass 2: re-encrypt (same salt = identical bytes) and upload pieces to B2
-    done = 0
+        # pass 2: re-encrypt (same salt = identical bytes) and upload pieces to B2
+        def put(i, data):
+            if hashlib.sha1(data).digest() != hashes[i]:
+                sys.exit("wh: file changed during upload, aborting")
+            tok = tokens[i]
+            request(tok["uploadUrl"], "POST", data, raw=True, headers={
+                "Authorization": tok["authorizationToken"],
+                "X-Bz-File-Name": f"{rid}/{i}",
+                "X-Bz-Content-Sha1": hashes[i].hex(),
+                "Content-Type": "application/octet-stream",
+            })
+            bar.add(len(data))
 
-    def put(i, data):
-        nonlocal done
-        if hashlib.sha1(data).digest() != hashes[i]:
-            sys.exit("wh: file changed during upload, aborting")
-        tok = tokens[i]
-        request(tok["uploadUrl"], "POST", data, raw=True, headers={
-            "Authorization": tok["authorizationToken"],
-            "X-Bz-File-Name": f"{rid}/{i}",
-            "X-Bz-Content-Sha1": hashes[i].hex(),
-            "Content-Type": "application/octet-stream",
-        })
-        done += len(data)
-        progress("uploading", done, enc_len)
+        with Bar("uploading", enc_len) as bar, ThreadPoolExecutor(PARALLEL) as pool:
+            batch = []
+            try:
+                for i, p in enumerate(pieces(encrypted(), plen)):
+                    batch.append(pool.submit(put, i, p))
+                    if len(batch) >= PARALLEL * 2:  # keep memory bounded
+                        batch.pop(0).result()
+                for f in batch:
+                    f.result()
+            except BaseException:
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
 
-    with ThreadPoolExecutor(PARALLEL) as pool:
-        batch = []
-        for i, p in enumerate(pieces(path, master, ece_salt, plen, start, size)):
-            batch.append(pool.submit(put, i, p))
-            if len(batch) >= PARALLEL * 2:  # keep memory bounded
-                batch.pop(0).result()
-        for f in batch:
-            f.result()
-    log()
-
-    request(f"{API}/room/{rid}/b2/finish-upload", "POST", {"success": True}, headers=auth)
-    return f"{SITE}/{rid}#{b64url(master)}"
+        request(f"{API}/room/{rid}/b2/finish-upload", "POST", {"success": True}, headers=auth)
+    except BaseException:
+        # or anyone who already has the link would wait for the rest until it expires
+        warn("upload stopped, removing the link…")
+        try:
+            request(f"{API}/room/{rid}", "DELETE", headers=auth, retries=2)
+        except RequestFailed as e:
+            warn(e)
+        raise
+    finally:
+        stop.set()
+    return link
 
 
 # ---------- splitting ----------
@@ -361,19 +572,21 @@ def upload(path, name, lifetime=None, max_downloads=None, start=0, size=None):
 def choose_split(name, size):
     """Explain what splitting means for the recipient. True to split, False for the website."""
     count = math.ceil(size / PART)
+    log()
+    warn(style(f"{name} is {human(size)}, but a Wormhole link can only store "
+               f"{human(MAX_CLOUD)}.", BOLD))
     log(f"""
-{name} is {human(size)}, but a Wormhole link can only store {human(MAX_CLOUD)}.
 wh can split it into {count} parts. You still share one link, but the recipient needs
 wh too: {REPO}
 Without it they would have to download {count} files and join them by hand.
 """)
-    log("  1  split it: the recipient has wh, or will install it")
+    log(f"  {style('1', BOLD, CYAN)}  split it: the recipient has wh, or will install it")
     if size <= SITE_MAX:
-        log("  2  use the website instead: works for anyone, but you have to keep the page")
+        log(f"  {style('2', BOLD, CYAN)}  use the website instead: works for anyone, but you have to keep the page")
         log("     open until they have finished downloading")
     else:
         log(f"     (the website is no alternative here, its limit is {human(SITE_MAX)})")
-    log("  q  cancel\n")
+    log(f"  {style('q', BOLD, CYAN)}  cancel\n")
     if not sys.stdin.isatty():
         sys.exit("wh: nothing uploaded. Add --split to split without being asked")
     while True:
@@ -390,10 +603,10 @@ def use_website(sources, packed):
     """Open the website. packed is the encrypted tar if there is one: it has to be kept."""
     if packed:
         name = free_name(os.path.basename(packed), os.getcwd())
-        log(f"saving {name} here, because the website can't add the password…")
+        step(f"saving {name} here, because the website can't add the password…")
         shutil.move(packed, name)
         sources = [os.path.abspath(name)]
-    log(f"drop this on {SITE} and keep the page open until the download has finished:")
+    log(f"\ndrop this on {style(SITE, BOLD, CYAN)} and keep the page open until the download has finished:")
     for src in sources:
         log(f"  {src}")
     if shutil.which("xdg-open"):
@@ -460,8 +673,9 @@ def parse_index(path):
     return name, parts
 
 
-def upload_split(path, name, lifetime=None, max_downloads=None):
-    """Upload path in parts, then an index of them. Returns the link to the index."""
+def upload_split(path, name, lifetime=None, max_downloads=None, on_ready=None):
+    """Upload path in parts, then an index of them. Returns the link to the index.
+    on_ready only gets it at the end, because the index needs the links to all parts."""
     before = os.stat(path)
     size = before.st_size
     count = math.ceil(size / PART)
@@ -480,7 +694,8 @@ def upload_split(path, name, lifetime=None, max_downloads=None):
             except RequestFailed as e:
                 if attempt == 2:
                     raise
-                log(f"\n{e}\ntrying part {i + 1} again…")
+                warn(e)
+                step(f"trying part {i + 1} again…")
                 time.sleep(10)
         now = os.stat(path)
         if (now.st_size, now.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
@@ -492,7 +707,8 @@ def upload_split(path, name, lifetime=None, max_downloads=None):
         with open(index, "w", encoding="utf-8") as f:
             f.write(make_index(name, size, parts, until))
         link = upload(index, f"{name}.parts.txt", lifetime, max_downloads)
-    log(f"sent in {count} parts, the first one expires {until}")
+    if on_ready:
+        on_ready(link, {"expires": expires, "downloads": max_downloads, "parts": count})
     return link
 
 
@@ -518,8 +734,18 @@ def safe_part(raw: bytes) -> str:
     return "_" if part in ("", ".", "..") else part
 
 
+def listing(items):
+    """Box rows naming the first few of items, a list of (name, details)."""
+    shown = items if len(items) <= 6 else items[:5]
+    rows = [f"{name}  ({info})" for name, info in shown]
+    if len(items) > len(shown):
+        rows.append(f"and {len(items) - len(shown):,} more")
+    return [("Files" if i == 0 and len(items) > 1 else "File" if i == 0 else "", row)
+            for i, row in enumerate(rows)]
+
+
 def open_room(rid, master):
-    """Wait until the upload is complete, then return (auth headers, torrent info)."""
+    """Wait until the upload is complete, then return (auth headers, torrent info, room)."""
     errors = {403: "the key in that link is wrong, check that you copied all of it",
               404: "no such link, check that you copied all of it",
               410: "that link has expired or reached its download limit"}
@@ -534,17 +760,18 @@ def open_room(rid, master):
         if room["cloudState"] == "uploaded" and room.get("encryptedTorrentFile"):
             break
         if not waiting:
-            log("the sender is still uploading, waiting…")
+            step("the sender is still uploading, waiting…")
             waiting = True
+            errors[404] = errors[410] = "the sender stopped the upload, or the link expired"
         time.sleep(5)
     meta = decrypt_meta(master, salt, base64.b64decode(room["encryptedTorrentFile"]))
-    return auth, bdecode(meta)[b"info"]
+    return auth, bdecode(meta)[b"info"], room
 
 
 def download(rid, master, folder, into=None):
     """Download and decrypt everything in the room into folder.
     Given the open file into, write the room's only file there instead."""
-    auth, info = open_room(rid, master)
+    auth, info, room = open_room(rid, master)
     if b"files" in info:
         files = [([safe_part(p) for p in f[b"path"]], f[b"length"]) for f in info[b"files"]]
     else:
@@ -558,8 +785,21 @@ def download(rid, master, folder, into=None):
     # check this first: the next request uses up one of the link's downloads
     if total > shutil.disk_usage(folder).free:
         sys.exit(f"wh: not enough disk space here for {human(total)}")
-    for parts, n in files:
-        log(f"receiving {'/'.join(parts)} ({human(n)})")
+    if into:
+        detail(f"receiving {files[0][0][-1]}")
+    elif len(files) == 1 and files[0][0][-1].endswith(".parts.txt"):
+        step("getting the list of parts…")
+    else:
+        rows = listing([("/".join(parts), human(n)) for parts, n in files])
+        if len(files) > 1:
+            rows.append(("Size", human(total)))
+        if room.get("expiresAtTimestampMs"):
+            rows.append(("Expires", expiry(room["expiresAtTimestampMs"] / 1000)))
+        left = room.get("remainingDownloads")
+        if isinstance(left, int):
+            rows.append(("Downloads", f"{max(left - 1, 0)} left after this one"))
+        box("Receiving", rows)
+    detail(f"{plural(count, 'piece')} of up to {human(plen)}")
     b2 = request(f"{API}/room/{rid}/b2/auth-download", "POST", headers=auth)
 
     def get(i):
@@ -569,10 +809,10 @@ def download(rid, master, folder, into=None):
             raise ValueError(f"piece {i} is damaged")
         return data
 
-    buf, batch, following, done = bytearray(), [], 0, 0
+    buf, batch, following = bytearray(), [], 0
 
     def read(n):
-        nonlocal following, done
+        nonlocal following
         while len(buf) < n:
             while following < count and len(batch) < PARALLEL * 2:  # keep memory bounded
                 batch.append(pool.submit(get, following))
@@ -580,14 +820,13 @@ def download(rid, master, folder, into=None):
             if not batch:
                 raise ValueError("file is cut short")
             data = batch.pop(0).result()
-            done += len(data)
-            progress("downloading", done, total)
+            bar.add(len(data))
             buf.extend(data)
         out = bytes(buf[:n])
         del buf[:n]
         return out
 
-    with ThreadPoolExecutor(PARALLEL) as pool:
+    with Bar("downloading", total) as bar, ThreadPoolExecutor(PARALLEL) as pool:
         try:
             if into:
                 ece_decrypt(read, total, master, into)
@@ -599,7 +838,6 @@ def download(rid, master, folder, into=None):
                     ece_decrypt(read, n, master, out)
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
-            log()
 
 
 def gpg_kind(path):
@@ -624,7 +862,7 @@ def decrypt(path, target, kind):
     """Decrypt a gpg file to target. False if that didn't work out."""
     name = os.path.basename(path)
     if not shutil.which("gpg"):
-        log("wh: install gpg to decrypt this")
+        warn("install gpg to decrypt this")
         return False
     cmd = ["gpg", "--quiet", "--yes", "--output", target]
     if kind == "key":  # encrypted to someone's key: gpg asks for whatever it needs
@@ -637,7 +875,7 @@ def decrypt(path, target, kind):
             return False
         if not pw:
             return False
-        log("decrypting…")
+        step("decrypting…")
         r = password_pipe(pw)
         res = subprocess.run(cmd + GPG_PASSWORD + ["--passphrase-fd", str(r), "--decrypt", path],
                              pass_fds=(r,), capture_output=True)
@@ -645,7 +883,7 @@ def decrypt(path, target, kind):
         if res.returncode == 0:
             return True
         err = res.stderr.decode(errors="replace").strip()
-        log("wrong password, try again" if "Bad session key" in err else err)
+        warn("wrong password, try again" if "Bad session key" in err else err)
 
 
 def is_tar(path):
@@ -666,10 +904,10 @@ def unzip(path, folder):
         with zipfile.ZipFile(path) as z:
             items = z.infolist()
             if any(i.flag_bits & 1 for i in items):
-                log("this zip has its own password, which wh can't open")
+                warn("this zip has its own password, which wh can't open")
                 return False
             if sum(i.file_size for i in items) > shutil.disk_usage(folder).free:
-                log("not enough disk space to unpack this")
+                warn("not enough disk space to unpack this")
                 return False
             for i in items:
                 # extract() keeps everything inside folder, but drops these two
@@ -686,7 +924,7 @@ def unzip(path, folder):
         return True
     except (zipfile.BadZipFile, NotImplementedError, OSError, ValueError, EOFError,
             RuntimeError, zlib.error) as e:
-        log(f"wh: {e}")
+        warn(e)
         return False
 
 
@@ -698,12 +936,12 @@ def unpack(path, tmp):
         name = GPG_NAME.sub("", os.path.basename(path)) or "decrypted"
         target = os.path.join(tempfile.mkdtemp(dir=tmp), name)
         if not decrypt(path, target, kind):
-            log("not decrypted, keeping the encrypted file")
+            warn("not decrypted, keeping the encrypted file")
             return [path]
         path, encrypted = target, True
     # an encrypted file may have lost its .tar name, so there the contents decide
     if (encrypted or TAR_NAME.search(path)) and is_tar(path):
-        log(f"unpacking {os.path.basename(path)}…")
+        step(f"unpacking {os.path.basename(path)}…")
         folder = tempfile.mkdtemp(dir=tmp)
         # tar itself refuses to write outside the folder it unpacks into
         res = subprocess.run(["tar", "-xf", path, "-C", folder, "--no-same-owner",
@@ -711,13 +949,13 @@ def unpack(path, tmp):
         os.chmod(folder, 0o700)  # a "." entry in the tar can change this
         if res.returncode == 0:
             return [os.path.join(folder, n) for n in sorted(os.listdir(folder))]
-        log("unpacking failed, keeping the tar")
+        warn("unpacking failed, keeping the tar")
     elif is_zip(path, encrypted):
-        log(f"unpacking {os.path.basename(path)}…")
+        step(f"unpacking {os.path.basename(path)}…")
         folder = tempfile.mkdtemp(dir=tmp)
         if unzip(path, folder):
             return [os.path.join(folder, n) for n in sorted(os.listdir(folder))]
-        log("not unpacked, keeping the zip")
+        warn("not unpacked, keeping the zip")
     return [path]
 
 
@@ -760,14 +998,14 @@ def join_parts(index, folder):
         have = f.seek(0, os.SEEK_END)
         if total - have > shutil.disk_usage(folder).free:
             sys.exit(f"wh: not enough disk space here for {human(total)}")
-        log(f"{name} ({human(total)}) comes in {len(parts)} parts")
+        box("Receiving", [("File", f"{name}  ({human(total)})"), ("Parts", str(len(parts)))])
         end = 0
         for i, (n, link) in enumerate(parts, 1):
             start, end = end, end + n
             if have >= end:
-                log(f"part {i} of {len(parts)}: already here")
+                done(f"part {i} of {len(parts)}: already here")
                 continue
-            log(f"part {i} of {len(parts)}:")
+            step(f"part {i} of {len(parts)} ({human(n)})")
             f.seek(start)
             f.truncate()  # drop what a broken-off try left of this part
             download(*link, folder, into=f)
@@ -777,18 +1015,23 @@ def join_parts(index, folder):
     return path
 
 
-def receive(rid, master, raw=False):
-    here = os.getcwd()
+def receive(rid, master, raw=False, into=None):
+    """Receive into the folder into, or the current one."""
+    here = os.path.realpath(into or ".")
     # split files: the index and the parts so far stay here until everything has arrived
     partial = os.path.join(here, f".wh-partial-{rid}")
     saved_index = os.path.join(partial, "index.txt")
 
     def finish(path, tmp, keep_as_is):
         for p in [path] if keep_as_is else unpack(path, tmp):
-            print("saved " + safe_part(os.fsencode(place(p, here))))
+            name = os.path.join(into or "", safe_part(os.fsencode(place(p, here))))
+            if sys.stdout.isatty() and sys.stderr.isatty():
+                done(f"saved {style(name, BOLD)}")
+            else:
+                print(f"saved {name}", flush=True)
 
     try:
-        # inside the current folder, so finished files only need to be renamed
+        # inside the destination, so finished files only need to be renamed
         with tempfile.TemporaryDirectory(prefix=".wh-", dir=here) as tmp:
             got = os.path.join(tmp, "got")
             os.mkdir(got)
@@ -820,8 +1063,8 @@ def receive(rid, master, raw=False):
         sys.exit("\nwh: cancelled")
     finally:
         if os.path.exists(partial):
-            log(f"not finished. To continue, run wh here again with the same link. To give up,\n"
-                f"delete {os.path.basename(partial)}")
+            warn("not finished. To continue, receive the same link into the same folder again. To "
+                f"give up,\ndelete {os.path.join(into or '', os.path.basename(partial))}")
 
 
 # ---------- packing ----------
@@ -876,46 +1119,52 @@ def ask_password():
     return pw
 
 
-def write_zip(sources, out, compress):
-    """Zip sources into the path or pipe out. Links are replaced by the file they point to,
-    because not every system can unpack them."""
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED if compress else zipfile.ZIP_STORED,
-                         strict_timestamps=False) as z:
-        def add(path, name):
-            if os.path.isfile(path) or os.path.isdir(path) and not os.path.islink(path):
-                z.write(path, name)
-            else:
-                log(f"leaving out {safe_part(os.fsencode(os.path.basename(path)))}: "
-                    "a zip can't hold this kind of file or link")
+def walk(sources):
+    """(path, name with folders) of every file and folder in sources. Links are replaced by
+    the file they point to, because not every system has them."""
+    def check(path, name):
+        if os.path.isfile(path) or os.path.isdir(path) and not os.path.islink(path):
+            yield path, name
+        else:
+            warn(f"leaving out {safe_part(os.fsencode(os.path.basename(path)))}: "
+                 "this kind of file or link can only be sent in a tar")
 
-        def fail(e):
-            raise e
+    def fail(e):
+        raise e
 
-        for src in sources:
-            parent = os.path.dirname(src)
-            add(src, os.path.relpath(src, parent))
-            if not os.path.isdir(src):
-                continue
-            for folder, dirs, files in os.walk(src, onerror=fail):
-                for n in sorted(dirs + files):
-                    path = os.path.join(folder, n)
-                    add(path, os.path.relpath(path, parent))
+    for src in sources:
+        parent = os.path.dirname(src)
+        yield from check(src, os.path.relpath(src, parent))
+        if not os.path.isdir(src):
+            continue
+        for folder, dirs, files in os.walk(src, onerror=fail):
+            for n in sorted(dirs + files):
+                path = os.path.join(folder, n)
+                yield from check(path, os.path.relpath(path, parent))
 
 
-def pack(sources, target, password=None, as_zip=False, compress=True):
+def write_zip(sources, out):
+    """Zip sources into the path or pipe out."""
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as z:
+        for path, name in walk(sources):
+            z.write(path, name)
+
+
+def pack(sources, target, password=None, as_zip=False):
     """Write a tar or zip of sources to target, piped through gpg if a password is given."""
-    tar = ["tar", "-c" + ("z" if compress else "") + "f", "-" if password else target]
+    tar = ["tar", "-czf", "-" if password else target]
     for src in sources:  # --add-file also copes with names starting with "-"
         tar += ["-C", os.path.dirname(src), "--add-file=" + os.path.basename(src)]
 
     def write(out):  # out is a path or a pipe
         if as_zip:
             try:
-                write_zip(sources, out, compress)
+                write_zip(sources, out)
                 return True
             except (OSError, ValueError) as e:
-                log(f"wh: {e}")
+                warn(e)
                 return False
+        detail(shlex.join(tar))
         return subprocess.run(tar, stdout=out if password else None).returncode == 0
 
     if not password:
@@ -940,6 +1189,26 @@ def pack(sources, target, password=None, as_zip=False, compress=True):
         sys.exit("wh: packing failed, nothing uploaded")
 
 
+def describe(sources):
+    """(name, details) for each item being sent."""
+    items = []
+    for src in sources:
+        name = safe_part(os.fsencode(os.path.basename(src)))
+        if not os.path.isdir(src):
+            items.append((name, human(os.path.getsize(src))))
+            continue
+        count = size = 0
+        for folder, _, files in os.walk(src):
+            for f in files:
+                count += 1
+                try:
+                    size += os.lstat(os.path.join(folder, f)).st_size
+                except OSError:
+                    pass  # gone already
+        items.append((name + "/", f"{plural(count, 'file')}, {human(size)}"))
+    return items
+
+
 def copy_to_clipboard(text):
     for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"]):
         if shutil.which(cmd[0]):
@@ -951,25 +1220,32 @@ def copy_to_clipboard(text):
 def main():
     ap = argparse.ArgumentParser(
         description="Send and receive files and folders through wormhole.app",
-        epilog="Run wh on its own to paste a link and receive into the current folder.")
+        epilog="Run wh on its own to paste a link and receive into the current folder, or the one given with -d.")
     ap.add_argument("paths", nargs="*", metavar="path-or-link",
                     help="files and/or folders to send (more than one are combined into a "
                          "single archive), or one wormhole.app link to receive")
     ap.add_argument("-n", "--name", help="name for the tar or zip (the extension is added)")
     ap.add_argument("-z", "--zip", action="store_true", help="make a zip instead of a tar")
-    ap.add_argument("-u", "--uncompressed", action="store_true",
-                    help="don't compress: quicker for photos, videos and the like")
+    ap.add_argument("-a", "--as-is", action="store_true",
+                    help="send the files as they are, without a tar or zip")
     ap.add_argument("-p", "--password", action="store_true",
                     help="encrypt the tar or zip with a password (you are prompted for it)")
     ap.add_argument("-e", "--expire", choices=EXPIRE, help="link lifetime (server default if omitted)")
     ap.add_argument("-l", "--limit", type=int, choices=sorted(LIMITS), help="max downloads")
     ap.add_argument("--no-copy", action="store_true", help="don't touch the clipboard")
+    ap.add_argument("-d", "--dir", metavar="FOLDER",
+                    help="when receiving, the folder to save into (default: the current one); "
+                         "created if it doesn't exist")
     ap.add_argument("--raw", action="store_true",
                     help="when receiving, save files as they are: no decrypting or unpacking")
+    ap.add_argument("-v", "--verbose", action="store_true",
+                    help="also show requests, commands and other details")
     ap.add_argument("--split", action="store_true",
                     help=f"split anything over {human(MAX_CLOUD)} without asking; the recipient "
                          "then needs wh too")
     a = ap.parse_args()
+    global VERBOSE
+    VERBOSE = a.verbose
 
     link = None
     if len(a.paths) == 1:
@@ -977,21 +1253,34 @@ def main():
     elif any(LINK.fullmatch(p) for p in a.paths):
         ap.error("give one link on its own to receive")
     if (link or not a.paths) and (a.name is not None or a.password or a.expire
-                                  or a.limit or a.split or a.zip or a.uncompressed):
-        ap.error("-n, -z, -u, -p, -e, -l and --split only apply when sending files or folders")
+                                  or a.limit or a.split or a.zip or a.as_is):
+        ap.error("-n, -z, -a, -p, -e, -l and --split only apply when sending files or folders")
+    if a.dir is not None:
+        if a.paths and not link:
+            ap.error("-d only applies when receiving")
+        a.dir = os.path.expanduser(a.dir)
+        if not a.dir or os.path.lexists(a.dir) and not os.path.isdir(a.dir):
+            ap.error(f"not a folder: {a.dir!r}")
     if not a.paths:
         link = parse_link(ask("paste a wormhole.app link: "))
         if not link:
             sys.exit("wh: that isn't a wormhole.app link")
     if link:
-        return receive(*link, raw=a.raw)
+        if a.dir:
+            try:
+                os.makedirs(a.dir, exist_ok=True)
+            except OSError as e:
+                sys.exit(f"wh: {e}")
+        return receive(*link, raw=a.raw, into=a.dir)
     if a.raw:
         ap.error("--raw only applies when receiving")
+    if a.as_is and (a.name is not None or a.zip or a.password or a.split):
+        ap.error("-n, -z, -p and --split need a tar or zip, so they don't go with -a")
 
     sources = resolve_sources(a.paths)
     first = os.path.basename(sources[0])
     as_zip = a.zip or (a.name or "").lower().endswith(".zip")
-    ext = ".zip" if as_zip else ".tar" if a.uncompressed else ".tar.gz"
+    ext = ".zip" if as_zip else ".tar.gz"
     if a.name is not None:
         name = archive_name(a.name, ext)
     elif len(sources) == 1:
@@ -1005,33 +1294,84 @@ def main():
     # /tmp is often kept in memory, which is no place for a big tar
     on_disk = "/var/tmp" if "TMPDIR" not in os.environ and os.access("/var/tmp", os.W_OK) else None
     with tempfile.TemporaryDirectory(prefix="wh-", dir=on_disk) as tmp:
+        files, split = None, False
         if len(sources) == 1 and os.path.isfile(sources[0]) and a.name is None \
                 and not password and not as_zip:
             name, target = first, sources[0]  # a lone file goes up as is
+        elif a.as_is:
+            files = [(path, n) for path, n in walk(sources) if not os.path.isdir(path)]
+            if not files:
+                sys.exit("wh: there are no files in there to send")
+            name, target = plural(len(files), "file"), None
         else:
             target = os.path.join(tmp, name)
-            log(f"packing {', '.join(map(os.path.basename, sources))}…")
-            pack(sources, target, password, as_zip, not a.uncompressed)
-        send, size = upload, os.path.getsize(target)
-        if needs_split(size):
-            if not a.split and not choose_split(name, size):
+            step("packing…")
+            pack(sources, target, password, as_zip)
+        if files:
+            sizes = [os.path.getsize(path) for path, _ in files]
+            size = sum(sizes)
+            if too_big(sum(map(encrypted_size, sizes))):
+                sys.exit(f"wh: this is {human(size)}, but a Wormhole link can only store "
+                         f"{human(MAX_CLOUD)}. Leave out -a, so wh can pack and split it")
+        else:
+            size = os.path.getsize(target)
+            split = needs_split(size)
+            if split and not a.split and not choose_split(name, size):
                 return use_website(sources, target if password else None)
-            send = upload_split
-        url = send(target, name, EXPIRE.get(a.expire), a.limit)
 
-    if not a.no_copy and copy_to_clipboard(url):
-        log("link copied to clipboard")
-        if shutil.which("notify-send"):
-            subprocess.run(["notify-send", "Wormhole link copied", url], check=False)
-    if send is upload_split:
-        log(f"the recipient needs wh to receive this: {REPO}")
-        if password:
-            log("send the password separately from the link")
+        def share(url, info):
+            rows = listing(describe(sources))
+            shown = safe_part(os.fsencode(name))
+            if files:
+                rows.append(("Sent as", f"separate files  ({human(size)})"))
+            elif target != sources[0]:
+                rows.append(("Sent as", f"{shown}  ({human(size)})"))
+            if "parts" in info:
+                rows.append(("Parts", f"{info['parts']}, so the recipient needs wh"))
+            if info["expires"]:
+                rows.append(("Expires", expiry(info["expires"])))
+            if info["downloads"]:
+                rows.append(("Downloads", f"up to {info['downloads']}"))
+            if password:
+                rows.append(("Password", "yes, send it separately from the link"))
+            box("Your link", rows, url, GREEN)
+            if not (sys.stdout.isatty() and sys.stderr.isatty()):
+                print(url, flush=True)  # for scripts; on a terminal the box has it
+            if not a.no_copy and copy_to_clipboard(url):
+                done("link copied to clipboard")
+                if shutil.which("notify-send"):
+                    subprocess.run(["notify-send", "Wormhole link copied", url], check=False)
+            if not split:
+                step("you can share it now, but keep this running until the upload is done")
+
+        options = {"lifetime": EXPIRE.get(a.expire), "max_downloads": a.limit, "on_ready": share}
+        if split:
+            upload_split(target, name, **options)
+        else:
+            upload(target, name, files=files, **options)
+    done("upload done")
+
+    if split:
+        log(f"  the recipient can get wh from {REPO}")
     elif password:
-        log("send the password separately from the link. They can receive it with wh, or unpack with:")
-        log(f"  {unpack_command(name)}")
-    print(url)
+        log(f"  without wh, the recipient can unpack it with:  {unpack_command(name)}")
 
 
 if __name__ == "__main__":
-    main()
+    # closing the terminal or being killed should clean up like Ctrl-C does
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        if signal.getsignal(sig) == signal.SIG_DFL:  # leaves nohup alone
+            signal.signal(sig, lambda *_: sys.exit("\nwh: stopped"))
+    try:
+        main()
+    except KeyboardInterrupt:
+        log("\n" + style("wh: cancelled", RED))
+        sys.exit(1)
+    except OSError as e:
+        log(style(f"wh: {e}", RED))
+        sys.exit(1)
+    except SystemExit as e:
+        if not isinstance(e.code, str):
+            raise
+        log(style(e.code, RED))
+        sys.exit(1)

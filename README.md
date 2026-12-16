@@ -34,7 +34,7 @@ wh report.pdf                       # one file, uploaded as is
 wh photos/                          # a folder, as photos.tar.gz
 wh photos/ notes.txt -n holiday     # several items in one tar, holiday.tar.gz
 wh photos/ -z                       # a zip instead, photos.zip
-wh photos/ -u                       # no compression, photos.tar
+wh *.jpg -a                         # separate files, no tar or zip
 wh photos/ -p                       # also encrypt the tar with a password
 wh photos/ -e 1h -l 5               # expire after 1 hour or 5 downloads
 ```
@@ -43,12 +43,20 @@ wh photos/ -e 1h -l 5               # expire after 1 hour or 5 downloads
 | --- | --- |
 | `-n`, `--name NAME` | Name for the tar or zip; the extension is added |
 | `-z`, `--zip` | Make a zip instead of a tar, for recipients who can't easily open tars |
-| `-u`, `--uncompressed` | Don't compress; quicker for photos, videos and other compressed files |
+| `-a`, `--as-is` | Send the files as they are, without a tar or zip |
 | `-p`, `--password` | Encrypt the tar or zip with a password, which you are prompted for |
 | `-e`, `--expire` | Link lifetime: `1h`, `2h`, `6h`, `12h` or `24h` |
 | `-l`, `--limit` | Maximum downloads: `1`, `5`, `10`, `20`, `50` or `100` |
 | `--split` | Split anything over 5.5 GB [without asking](#files-over-55-gb) |
 | `--no-copy` | Don't copy the link to the clipboard |
+| `-v`, `--verbose` | Show requests, commands and other details; also works when receiving |
+
+The link appears, and is copied, as soon as the upload starts. You can share it straight away:
+`wh` at the other end waits until the upload is complete. Keep the sending `wh` running until
+then. If it fails or you stop it, the link is removed. (For [split files](#files-over-55-gb) the
+link comes at the end.)
+
+In a script, `link=$(wh report.pdf)` gives you just the link. Set `NO_COLOR` to turn off colours.
 
 Recipients can use `wh` or open the link in a browser. If you used `-p` and they don't have
 `wh`, they unpack the download with:
@@ -58,8 +66,14 @@ gpg -d holiday.tar.gz.gpg | tar -xz
 ```
 
 A zip opens by double-clicking on Windows and macOS. With `-p` it becomes a `.zip.gpg`, which
-needs `wh` or `gpg` to open. Links inside a zip are replaced by the files they point to; links
-to folders are left out.
+needs `wh` or `gpg` to open.
+
+With `-a` nothing is packed: in a browser, recipients see the list of files and can download
+them one by one. Folders are kept, but not empty ones, file dates or permissions. It can't be
+combined with a password or split.
+
+With `-z` and `-a`, links are replaced by the files they point to, and links to folders are
+left out.
 
 ## Receive
 
@@ -71,6 +85,13 @@ paste a wormhole.app link: https://wormhole.app/…#…
 ```
 
 You can also pass it directly, in quotes so the shell leaves the `#` alone: `wh '<link>'`.
+
+To save somewhere else, use `-d`. The folder is created if it doesn't exist:
+
+```sh
+wh -d ~/Downloads                   # then paste the link
+wh '<link>' -d ~/Downloads
+```
 
 - Tars and zips are unpacked, and `gpg` files are decrypted after asking for the password. They don't
   have to be made with `wh`, and links created on the website work too. Zips with a password
@@ -93,15 +114,15 @@ Wormhole stores at most 5.5 GB per link. For anything bigger, `wh` asks what to 
   to theirs, so you have to keep the page open until they have finished. `wh` can't receive
   these.
 
-If a split download breaks off, run `wh` in the same folder with the same link: parts that had
+If a split download breaks off, receive the same link into the same folder again: parts that had
 finished are kept. Each part has its own expiry and download limit, so avoid short `-e` times
 and `-l 1`. Unpacking can temporarily take up to three times the size of the download.
 
 ## How it works
 
-1. Folders, multiple items, and anything with `-n`, `-z` or `-p` are packed into a `.tar.gz`,
-   `.tar` or `.zip`. With `-p`, that is piped straight through `gpg` (AES-256), so the
-   unencrypted version is never written to disk.
+1. Folders, multiple items, and anything with `-n`, `-z` or `-p` are packed into a `.tar.gz`
+   or `.zip`, unless you use `-a`. With `-p`, that is piped straight through `gpg` (AES-256), so
+   the unencrypted version is never written to disk.
 2. `wh` generates a random 128-bit key and encrypts the file with AES-128-GCM
    ([RFC 8188](https://www.rfc-editor.org/rfc/rfc8188)).
 3. It creates a room on wormhole.app and attaches an encrypted description of the file,
