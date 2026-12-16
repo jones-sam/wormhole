@@ -1,8 +1,9 @@
 # wh
 
-Share files and folders from the command line through [wormhole.app](https://wormhole.app).
-`wh` packs them, encrypts them, uploads them, then prints the share link and copies it to
-your clipboard.
+Send and receive files and folders from the command line through
+[wormhole.app](https://wormhole.app), without opening a browser. `wh` packs, encrypts and
+uploads them, then prints the share link and copies it to your clipboard. At the other end,
+`wh` takes the link and puts the files in the current folder.
 
 This is an unofficial client. It isn't affiliated with Wormhole, and it uses the same API as
 the website, so it could stop working if that changes.
@@ -13,7 +14,7 @@ the website, so it could stop working if that changes.
 
 - Python 3 with [`cryptography`](https://cryptography.io)
 - GNU `tar`
-- `gpg`, only for password protection
+- `gpg`, only for password-protected files
 - `wl-copy` or `xclip`, only for copying the link
 
 ```sh
@@ -26,7 +27,7 @@ ln -s "$PWD/wh.py" ~/.local/bin/wh   # ~/.local/bin must be on your PATH
 
 On Arch, install the Python dependency with `sudo pacman -S python-cryptography`.
 
-## Use
+## Send
 
 ```sh
 wh report.pdf                       # one file, uploaded as is
@@ -44,11 +45,31 @@ wh photos/ -e 1h -l 5               # expire after 1 hour or 5 downloads
 | `-l`, `--limit` | Maximum downloads: `1`, `5`, `10`, `20`, `50` or `100` |
 | `--no-copy` | Don't copy the link to the clipboard |
 
-Recipients open the link in a browser. If you used `-p`, they unpack the download with:
+Recipients can use `wh` or open the link in a browser. If you used `-p` and they don't have
+`wh`, they unpack the download with:
 
 ```sh
 gpg -d holiday.tar.gz.gpg | tar -xz
 ```
+
+## Receive
+
+Go to the folder you want the files in, run `wh`, and paste the link:
+
+```sh
+$ wh
+paste a wormhole.app link: https://wormhole.app/…#…
+```
+
+You can also pass it directly, in quotes so the shell leaves the `#` alone: `wh '<link>'`.
+
+- Tars are unpacked, and `gpg` files are decrypted after asking for the password. They don't
+  have to be made with `wh`, and links created on the website work too.
+- If you skip the password or something can't be unpacked, you get the file as it was sent.
+- Nothing is overwritten. If a name is taken, the new one becomes `photos (1)`.
+- `--raw` saves exactly what was sent, with no decrypting or unpacking.
+
+Each receive counts as one download towards the link's limit.
 
 ## How it works
 
@@ -62,6 +83,8 @@ gpg -d holiday.tar.gz.gpg | tar -xz
 4. The encrypted pieces are uploaded directly to Wormhole's storage on Backblaze B2.
 5. The key goes in the link after the `#`. Browsers don't send that part to the server, so
    Wormhole never receives the key.
+
+Receiving does the same in reverse, and checks every piece against its hash.
 
 ### Who can open a file
 
