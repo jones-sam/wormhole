@@ -43,6 +43,7 @@ wh photos/ -e 1h -l 5               # expire after 1 hour or 5 downloads
 | `-p`, `--password` | Encrypt the tar with a password, which you are prompted for |
 | `-e`, `--expire` | Link lifetime: `1h`, `2h`, `6h`, `12h` or `24h` |
 | `-l`, `--limit` | Maximum downloads: `1`, `5`, `10`, `20`, `50` or `100` |
+| `--split` | Split anything over 5.5 GB [without asking](#files-over-55-gb) |
 | `--no-copy` | Don't copy the link to the clipboard |
 
 Recipients can use `wh` or open the link in a browser. If you used `-p` and they don't have
@@ -70,6 +71,22 @@ You can also pass it directly, in quotes so the shell leaves the `#` alone: `wh 
 - `--raw` saves exactly what was sent, with no decrypting or unpacking.
 
 Each receive counts as one download towards the link's limit.
+
+## Files over 5.5 GB
+
+Wormhole stores at most 5.5 GB per link. For anything bigger, `wh` asks what to do:
+
+- **Split it.** `wh` uploads parts of up to 5 GB, then a small index that lists them, and gives
+  you one link to share. The recipient should have `wh` too: it fetches and joins the parts by
+  itself. Without it they get a text file with the links and instructions for joining the
+  parts by hand.
+- **Use the website** (up to 10 GB). This works for anyone, but goes straight from your browser
+  to theirs, so you have to keep the page open until they have finished. `wh` can't receive
+  these.
+
+If a split download breaks off, run `wh` in the same folder with the same link: parts that had
+finished are kept. Each part has its own expiry and download limit, so avoid short `-e` times
+and `-l 1`. Unpacking can temporarily take up to three times the size of the download.
 
 ## How it works
 

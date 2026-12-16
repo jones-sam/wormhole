@@ -2,7 +2,7 @@
 """wh: send and receive files and folders through wormhole.app, end-to-end encrypted.
 
 send:     wh <folder-or-file>... [-n NAME] [-p] [-e 1h|2h|6h|12h|24h]
-             [-l 1|5|10|20|50|100] [--no-copy]
+             [-l 1|5|10|20|50|100] [--no-copy] [--split]
 receive:  wh            (then paste the link)
           wh '<link>' [--raw]
 needs:    python-cryptography (pacman -S python-cryptography), tar, wl-clipboard or xclip,
@@ -14,6 +14,10 @@ the link alone is not enough to open it.
 
 Receiving saves into the current folder. Tars are unpacked and gpg files decrypted, asking
 for the password, whether or not they were made with this script. Nothing is overwritten.
+
+Wormhole stores at most 5.5 GB per link. Anything bigger is split, after asking, into
+several uploads plus a small index that lists them; the link to the index is the one to
+share. The index is plain text, so the parts can also be joined by hand.
 
 How it works (same protocol as the wormhole.app web client):
   1. random 16-byte master key -> stays in the URL fragment, never sent
@@ -60,6 +64,11 @@ TAG = 16                # GCM tag
 REC_DATA = RS - TAG - 1 # plaintext bytes per record (1 byte delimiter)
 HEADER_LEN = 16 + 4 + 1 # salt + rs + idlen
 PARALLEL = 4
+MAX_CLOUD = int(os.environ.get("WH_MAX_SIZE", 5.5e9))  # most the server stores per link
+PART = MAX_CLOUD * 10 // 11  # 5 GB, leaves room for the encryption overhead
+SITE_MAX = 10e9              # the website's own limit, above MAX_CLOUD it is peer-to-peer
+REPO = "https://github.com/jones-sam/wormhole"
+INDEX_MAGIC = "wh split file, version 1"
 
 LINK = re.compile(r"(?:https?://)?(?:www\.)?wormhole\.app/([\w-]+)/?(?:#([\w-]*)=*)?", re.ASCII)
 TAR_NAME = re.compile(r"\.(tar(\.\w+)?|tgz|tbz2?|txz|tzst)$", re.IGNORECASE)
@@ -76,6 +85,19 @@ def b64(b: bytes) -> str:
 
 def b64url(b: bytes) -> str:
     return base64.urlsafe_b64encode(b).decode().rstrip("=")
+
+
+def human(n):
+    return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{n / 1e6:.1f} MB"
+
+
+def ask(prompt):
+    """Like input(), but prompts on stderr so stdout only ever has results."""
+    print(prompt, end="", file=sys.stderr, flush=True)
+    try:
+        return input().strip()
+    except (EOFError, KeyboardInterrupt):
+        sys.exit("\nwh: cancelled")
 
 
 def progress(verb, done, total):
@@ -101,14 +123,24 @@ def ece_keys(master: bytes, salt: bytes):
     return aes, lambda seq: head + struct.pack(">I", tail ^ seq)
 
 
-def ece_stream(path: str, master: bytes, salt: bytes):
-    """Yield the encrypted stream: header, then records. Deterministic for a given salt."""
+def ece_stream(path: str, master: bytes, salt: bytes, start=0, size=None):
+    """Yield the encrypted stream: header, then records. Deterministic for a given salt.
+    With start and size, only that part of the file is encrypted."""
     aes, nonce = ece_keys(master, salt)
     yield salt + struct.pack(">IB", RS, 0)
     with open(path, "rb") as f:
-        cur, seq = f.read(REC_DATA), 0
+        f.seek(start)
+        left = os.fstat(f.fileno()).st_size - start if size is None else size
+
+        def read():
+            nonlocal left
+            data = f.read(min(REC_DATA, left))
+            left -= len(data)
+            return data
+
+        cur, seq = read(), 0
         while cur:
-            nxt = f.read(REC_DATA)
+            nxt = read()
             pad = b"\x01" if nxt else b"\x02"  # 1 = more records follow, 2 = last
             yield aes.encrypt(nonce(seq), cur + pad, None)
             cur, seq = nxt, seq + 1
@@ -131,9 +163,9 @@ def ece_decrypt(read, enc_len: int, master: bytes, out):
         seq += 1
 
 
-def pieces(path, master, salt, plen):
+def pieces(path, master, salt, plen, start=0, size=None):
     buf = bytearray()
-    for chunk in ece_stream(path, master, salt):
+    for chunk in ece_stream(path, master, salt, start, size):
         buf += chunk
         while len(buf) >= plen:
             yield bytes(buf[:plen])
@@ -212,6 +244,10 @@ def round_size_mb(n):
 
 # ---------- HTTP ----------
 
+class RequestFailed(SystemExit):
+    """Ends the program with a message unless something catches it to try again."""
+
+
 def request(url, method="GET", body=None, headers=None, raw=False, retries=3,
             errors=None):
     """errors maps HTTP status codes to friendlier messages."""
@@ -229,17 +265,25 @@ def request(url, method="GET", body=None, headers=None, raw=False, retries=3,
         except urllib.error.HTTPError as e:
             msg = e.read().decode(errors="replace")[:300]
             if e.code in (errors or {}):
-                sys.exit(f"wh: {errors[e.code]}")
+                raise RequestFailed(f"wh: {errors[e.code]}")
             if e.code < 500 or attempt == retries:
-                sys.exit(f"wh: {method} {url} -> HTTP {e.code}: {msg}")
+                raise RequestFailed(f"wh: {method} {url} -> HTTP {e.code}: {msg}")
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
             if attempt == retries:
-                sys.exit(f"wh: {method} {url} failed: {e}")
+                raise RequestFailed(f"wh: {method} {url} failed: {e}")
         time.sleep(0.5 * 2 ** (attempt - 1))
 
 
-def upload(path, name, lifetime=None, max_downloads=None):
-    size = os.path.getsize(path)
+def needs_split(size):
+    enc_len = encrypted_size(size)
+    plen = piece_length(enc_len)
+    return math.ceil(enc_len / plen) * plen > MAX_CLOUD  # how the website counts it
+
+
+def upload(path, name, lifetime=None, max_downloads=None, start=0, size=None):
+    """Upload a file, or size bytes of it from start, and return the link."""
+    if size is None:
+        size = os.path.getsize(path)
     enc_len = encrypted_size(size)
     plen = piece_length(enc_len)
     master = secrets.token_bytes(16)   # goes in the URL fragment only
@@ -247,8 +291,8 @@ def upload(path, name, lifetime=None, max_downloads=None):
     room_salt = secrets.token_bytes(16)
 
     # pass 1: hash encrypted pieces (streamed, nothing kept in memory)
-    log(f"encrypting {name} ({size / 1e6:.1f} MB)…")
-    hashes = [hashlib.sha1(p).digest() for p in pieces(path, master, ece_salt, plen)]
+    log(f"encrypting {name} ({human(size)})…")
+    hashes = [hashlib.sha1(p).digest() for p in pieces(path, master, ece_salt, plen, start, size)]
     torrent, info_hash = build_torrent(name, enc_len, plen, hashes,
                                        secrets.token_hex(16), int(time.time()))
 
@@ -296,7 +340,7 @@ def upload(path, name, lifetime=None, max_downloads=None):
 
     with ThreadPoolExecutor(PARALLEL) as pool:
         batch = []
-        for i, p in enumerate(pieces(path, master, ece_salt, plen)):
+        for i, p in enumerate(pieces(path, master, ece_salt, plen, start, size)):
             batch.append(pool.submit(put, i, p))
             if len(batch) >= PARALLEL * 2:  # keep memory bounded
                 batch.pop(0).result()
@@ -306,6 +350,134 @@ def upload(path, name, lifetime=None, max_downloads=None):
 
     request(f"{API}/room/{rid}/b2/finish-upload", "POST", {"success": True}, headers=auth)
     return f"{SITE}/{rid}#{b64url(master)}"
+
+
+# ---------- splitting ----------
+
+def choose_split(name, size):
+    """Explain what splitting means for the recipient. True to split, False for the website."""
+    count = math.ceil(size / PART)
+    log(f"""
+{name} is {human(size)}, but a Wormhole link can only store {human(MAX_CLOUD)}.
+wh can split it into {count} parts. You still share one link, but the recipient needs
+wh too: {REPO}
+Without it they would have to download {count} files and join them by hand.
+""")
+    log("  1  split it: the recipient has wh, or will install it")
+    if size <= SITE_MAX:
+        log("  2  use the website instead: works for anyone, but you have to keep the page")
+        log("     open until they have finished downloading")
+    else:
+        log(f"     (the website is no alternative here, its limit is {human(SITE_MAX)})")
+    log("  q  cancel\n")
+    if not sys.stdin.isatty():
+        sys.exit("wh: nothing uploaded. Add --split to split without being asked")
+    while True:
+        answer = ask("choose: ").lower()
+        if answer == "1":
+            return True
+        if answer == "2" and size <= SITE_MAX:
+            return False
+        if answer in ("q", ""):
+            sys.exit("wh: cancelled, nothing uploaded")
+
+
+def use_website(sources, packed):
+    """Open the website. packed is the encrypted tar if there is one: it has to be kept."""
+    if packed:
+        name = free_name(os.path.basename(packed), os.getcwd())
+        log(f"saving {name} here, because the website can't add the password…")
+        shutil.move(packed, name)
+        sources = [os.path.abspath(name)]
+    log(f"drop this on {SITE} and keep the page open until the download has finished:")
+    for src in sources:
+        log(f"  {src}")
+    if shutil.which("xdg-open"):
+        subprocess.run(["xdg-open", SITE], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def make_index(name, size, parts, expires):
+    """Text that wh can parse and a person can follow. parts is a list of (size, link)."""
+    name = safe_part(name.encode(errors="replace"))
+    files = [f"{name}.part{i:03d}" for i in range(1, len(parts) + 1)]
+    joined, q = "+".join(f'"{f}"' for f in files), shlex.quote(name)
+    steps = [f"Linux or Mac:  cat {' '.join(map(shlex.quote, files))} > {q}",
+             f'     Windows:       copy /b {joined} "{name}"']
+    if name.endswith(".tar.gz.gpg"):
+        steps.append(f"  3. Unpack it, with the password:  gpg -d {q} | tar -xz")
+    elif name.endswith(".tar.gz"):
+        steps.append(f"  3. Unpack it:  tar -xzf {q}")
+    lines = [INDEX_MAGIC, "",
+             f"{name} was too big for one link, so it was sent in {len(parts)} parts.", "",
+             f"The easy way: install wh from {REPO}",
+             "then run wh and paste the link that gave you this file.", "",
+             "By hand:",
+             "  1. Open each link below and download the file.",
+             "  2. Join them in order:", "     " + "\n".join(steps), "",
+             f"The first link expires {expires}.", "",
+             f"name: {name}", f"size: {size}"]
+    return "\n".join(lines + [f"part: {n} {link}" for n, link in parts]) + "\n"
+
+
+def parse_index(path):
+    """(name, [(size, link)]) if path is an index made by make_index, else None."""
+    if os.path.getsize(path) > 1e6:
+        return None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        lines = f.read().splitlines()
+    if lines[:1] != [INDEX_MAGIC]:
+        return None
+    name, size, parts = None, None, []
+    for line in lines:
+        key, _, value = line.partition(": ")
+        if key == "name":
+            name = safe_part(value.encode())
+        elif key == "size":
+            size = int(value)
+        elif key == "part":
+            n, link = value.split()
+            parts.append((int(n), parse_link(link)))
+    if not name or not parts or any(n <= 0 or not link for n, link in parts) \
+            or sum(n for n, _ in parts) != size:
+        raise ValueError("the list of parts is incomplete")
+    return name, parts
+
+
+def upload_split(path, name, lifetime=None, max_downloads=None):
+    """Upload path in parts, then an index of them. Returns the link to the index."""
+    before = os.stat(path)
+    size = before.st_size
+    count = math.ceil(size / PART)
+    lifetime = lifetime or EXPIRE["24h"]  # the longest there is
+    expires = time.time() + lifetime      # when the first part goes
+    parts = []
+    for i in range(count):
+        start = i * PART
+        n = min(PART, size - start)
+        for attempt in range(3):
+            if time.time() > expires:
+                sys.exit("wh: the first part expired before the last was uploaded")
+            try:
+                link = upload(path, f"{name}.part{i + 1:03d}", lifetime, max_downloads, start, n)
+                break
+            except RequestFailed as e:
+                if attempt == 2:
+                    raise
+                log(f"\n{e}\ntrying part {i + 1} again…")
+                time.sleep(10)
+        now = os.stat(path)
+        if (now.st_size, now.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+            sys.exit("wh: file changed during upload, aborting")
+        parts.append((n, link))
+    until = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(expires))
+    with tempfile.TemporaryDirectory(prefix="wh-") as tmp:
+        index = os.path.join(tmp, "index")
+        with open(index, "w", encoding="utf-8") as f:
+            f.write(make_index(name, size, parts, until))
+        link = upload(index, f"{name}.parts.txt", lifetime, max_downloads)
+    log(f"sent in {count} parts, the first one expires {until}")
+    return link
 
 
 # ---------- receiving ----------
@@ -353,26 +525,29 @@ def open_room(rid, master):
     return auth, bdecode(meta)[b"info"]
 
 
-def download(rid, master, folder):
-    """Download and decrypt everything in the room into folder."""
+def download(rid, master, folder, into=None):
+    """Download and decrypt everything in the room into folder.
+    Given the open file into, write the room's only file there instead."""
     auth, info = open_room(rid, master)
     if b"files" in info:
         files = [([safe_part(p) for p in f[b"path"]], f[b"length"]) for f in info[b"files"]]
     else:
         files = [([safe_part(info[b"name"])], info[b"length"])]
+    if into and len(files) != 1:
+        raise ValueError("expected a single file")
     total, plen, hashes = sum(n for _, n in files), info[b"piece length"], info[b"pieces"]
     count = math.ceil(total / plen)
     if len(hashes) != count * 20:
         raise ValueError("piece list doesn't match the file sizes")
     # check this first: the next request uses up one of the link's downloads
     if total > shutil.disk_usage(folder).free:
-        sys.exit(f"wh: not enough disk space here for {total / 1e6:.1f} MB")
+        sys.exit(f"wh: not enough disk space here for {human(total)}")
     for parts, n in files:
-        log(f"receiving {'/'.join(parts)} ({n / 1e6:.1f} MB)")
+        log(f"receiving {'/'.join(parts)} ({human(n)})")
     b2 = request(f"{API}/room/{rid}/b2/auth-download", "POST", headers=auth)
 
     def get(i):
-        data = request(f"{b2['downloadUrl']}/file/{BUCKET}/{rid}/{i}", raw=True, retries=5,
+        data = request(f"{b2['downloadUrl']}/file/{BUCKET}/{rid}/{i}", raw=True, retries=7,
                        headers={"Authorization": b2["authorizationToken"]})
         if hashlib.sha1(data).digest() != hashes[i * 20:i * 20 + 20]:
             raise ValueError(f"piece {i} is damaged")
@@ -398,6 +573,9 @@ def download(rid, master, folder):
 
     with ThreadPoolExecutor(PARALLEL) as pool:
         try:
+            if into:
+                ece_decrypt(read, total, master, into)
+                return
             for parts, n in files:
                 path = os.path.join(folder, *parts)
                 os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -485,17 +663,22 @@ def unpack(path, tmp):
     return [path]
 
 
-def place(path, folder):
-    """Move path into folder under a free name, never overwriting. Returns the name."""
-    name = os.path.basename(path)
+def free_name(name, folder, is_dir=False):
+    """name, or "name (1)" and so on if folder already has something called that."""
     m = TAR_NAME.search(name)  # so a second a.tar.gz becomes "a (1).tar.gz"
     stem, ext = (name[:m.start()], m[0]) if m else os.path.splitext(name)
-    if os.path.isdir(path):
+    if is_dir:
         stem, ext = name, ""
     n = 1
     while os.path.lexists(os.path.join(folder, name)):
         name = f"{stem} ({n}){ext}"
         n += 1
+    return name
+
+
+def place(path, folder):
+    """Move path into folder, never overwriting. Returns the name it got."""
+    name = free_name(os.path.basename(path), folder, os.path.isdir(path))
     target = os.path.join(folder, name)
     if os.path.isdir(path) and not os.path.islink(path):
         mode = os.stat(path).st_mode & 0o7777
@@ -507,29 +690,80 @@ def place(path, folder):
     return name
 
 
+def join_parts(index, folder):
+    """Download the parts listed in index into one file in folder. Returns its path.
+    Parts that an earlier try finished are kept."""
+    name, parts = index
+    joined = os.path.join(folder, "joined")
+    os.makedirs(joined, exist_ok=True)
+    path = os.path.join(joined, name)
+    total = sum(n for n, _ in parts)
+    with open(path, "r+b" if os.path.exists(path) else "w+b") as f:
+        have = f.seek(0, os.SEEK_END)
+        if total - have > shutil.disk_usage(folder).free:
+            sys.exit(f"wh: not enough disk space here for {human(total)}")
+        log(f"{name} ({human(total)}) comes in {len(parts)} parts")
+        end = 0
+        for i, (n, link) in enumerate(parts, 1):
+            start, end = end, end + n
+            if have >= end:
+                log(f"part {i} of {len(parts)}: already here")
+                continue
+            log(f"part {i} of {len(parts)}:")
+            f.seek(start)
+            f.truncate()  # drop what a broken-off try left of this part
+            download(*link, folder, into=f)
+            if f.tell() != end:
+                raise ValueError(f"part {i} has the wrong size")
+            f.flush()
+    return path
+
+
 def receive(rid, master, raw=False):
     here = os.getcwd()
+    # split files: the index and the parts so far stay here until everything has arrived
+    partial = os.path.join(here, f".wh-partial-{rid}")
+    saved_index = os.path.join(partial, "index.txt")
+
+    def finish(path, tmp, keep_as_is):
+        for p in [path] if keep_as_is else unpack(path, tmp):
+            print("saved " + safe_part(os.fsencode(place(p, here))))
+
     try:
         # inside the current folder, so finished files only need to be renamed
         with tempfile.TemporaryDirectory(prefix=".wh-", dir=here) as tmp:
             got = os.path.join(tmp, "got")
             os.mkdir(got)
             try:
-                download(rid, master, got)
+                index = parse_index(saved_index) if os.path.exists(saved_index) else None
+                if not index:
+                    download(rid, master, got)
+                    names = os.listdir(got)
+                    only = os.path.join(got, names[0]) if len(names) == 1 else None
+                    if only and os.path.isfile(only):
+                        index = parse_index(only)
+                    if index:
+                        os.makedirs(partial, exist_ok=True)
+                        os.replace(only, saved_index)
+                if index:
+                    finish(join_parts(index, partial), tmp, raw)
+                    shutil.rmtree(partial)
+                    return
             except InvalidTag:
                 sys.exit("wh: couldn't decrypt the download, is the link complete?")
             except (KeyError, TypeError, ValueError, IndexError) as e:
                 sys.exit(f"wh: the download is damaged or in an unknown format: {e}")
             for name in sorted(os.listdir(got)):
                 path = os.path.join(got, name)
-                keep = [path] if raw or os.path.isdir(path) else unpack(path, tmp)
-                for p in keep:
-                    final = place(p, here)
-                    print("saved " + safe_part(os.fsencode(final)))
+                finish(path, tmp, raw or os.path.isdir(path))
     except OSError as e:
         sys.exit(f"wh: {e}")
     except KeyboardInterrupt:
         sys.exit("\nwh: cancelled")
+    finally:
+        if os.path.exists(partial):
+            log(f"not finished. To continue, run wh here again with the same link. To give up,\n"
+                f"delete {os.path.basename(partial)}")
 
 
 # ---------- packing ----------
@@ -631,6 +865,9 @@ def main():
     ap.add_argument("--no-copy", action="store_true", help="don't touch the clipboard")
     ap.add_argument("--raw", action="store_true",
                     help="when receiving, save files as they are: no decrypting or unpacking")
+    ap.add_argument("--split", action="store_true",
+                    help=f"split anything over {human(MAX_CLOUD)} without asking; the recipient "
+                         "then needs wh too")
     a = ap.parse_args()
 
     link = None
@@ -638,14 +875,11 @@ def main():
         link = parse_link(a.paths[0])
     elif any(LINK.fullmatch(p) for p in a.paths):
         ap.error("give one link on its own to receive")
-    if (link or not a.paths) and (a.name is not None or a.password or a.expire or a.limit):
-        ap.error("-n, -p, -e and -l only apply when sending files or folders")
+    if (link or not a.paths) and (a.name is not None or a.password or a.expire
+                                  or a.limit or a.split):
+        ap.error("-n, -p, -e, -l and --split only apply when sending files or folders")
     if not a.paths:
-        try:
-            print("paste a wormhole.app link: ", end="", file=sys.stderr, flush=True)
-            link = parse_link(input())
-        except (EOFError, KeyboardInterrupt):
-            sys.exit("\nwh: cancelled")
+        link = parse_link(ask("paste a wormhole.app link: "))
         if not link:
             sys.exit("wh: that isn't a wormhole.app link")
     if link:
@@ -665,20 +899,31 @@ def main():
     if password:
         name += ".gpg"
 
-    with tempfile.TemporaryDirectory(prefix="wh-") as tmp:
+    # /tmp is often kept in memory, which is no place for a big tar
+    on_disk = "/var/tmp" if "TMPDIR" not in os.environ and os.access("/var/tmp", os.W_OK) else None
+    with tempfile.TemporaryDirectory(prefix="wh-", dir=on_disk) as tmp:
         if len(sources) == 1 and os.path.isfile(sources[0]) and a.name is None and not password:
             name, target = first, sources[0]  # a lone file goes up as is
         else:
             target = os.path.join(tmp, name)
             log(f"packing {', '.join(map(os.path.basename, sources))}…")
             pack(sources, target, password)
-        url = upload(target, name, EXPIRE.get(a.expire), a.limit)
+        send, size = upload, os.path.getsize(target)
+        if needs_split(size):
+            if not a.split and not choose_split(name, size):
+                return use_website(sources, target if password else None)
+            send = upload_split
+        url = send(target, name, EXPIRE.get(a.expire), a.limit)
 
     if not a.no_copy and copy_to_clipboard(url):
         log("link copied to clipboard")
         if shutil.which("notify-send"):
             subprocess.run(["notify-send", "Wormhole link copied", url], check=False)
-    if password:
+    if send is upload_split:
+        log(f"the recipient needs wh to receive this: {REPO}")
+        if password:
+            log("send the password separately from the link")
+    elif password:
         log("send the password separately from the link. They can receive it with wh, or unpack with:")
         log(f"  gpg -d {shlex.quote(name)} | tar -xz")
     print(url)
