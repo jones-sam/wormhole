@@ -70,13 +70,18 @@ wh photos/ -e 1h -l 5               # expire after 1 hour or 5 downloads
 | `-e`, `--expire` | Link lifetime: `1h`, `2h`, `6h`, `12h` or `24h` |
 | `-l`, `--limit` | Maximum downloads: `1`, `5`, `10`, `20`, `50` or `100` |
 | `--split` | Split anything over 5.5 GB [without asking](#files-over-55-gb) |
+| `-c`, `--copy-command` | Copy the `wh` command for the recipient instead of the link |
 | `--no-copy` | Don't copy the link to the clipboard |
-| `-v`, `--verbose` | Show requests, commands and other details; also works when receiving |
+| `--no-animation` | Show only the progress bar; also works when receiving, or set `WH_NO_ANIMATION` |
+| `-v`, `--verbose` | Show requests, commands, each file as it is packed or unpacked, and other details; also works when receiving |
 
 The link appears, and is copied, as soon as the upload starts. You can share it straight away:
 `wh` at the other end waits until the upload is complete. Keep the sending `wh` running until
 then. If it fails or you stop it, the link is removed. (For [split files](#files-over-55-gb) the
 link comes at the end.)
+
+While it uploads, press `c` to copy the `wh` command for the recipient, or `l` to copy the link
+again. With `-c` the command is copied from the start.
 
 In a script, `link=$(wh report.pdf)` gives you just the link. Set `NO_COLOR` to turn off colours.
 
@@ -107,6 +112,10 @@ paste a wormhole.app link: https://wormhole.app/…#…
 ```
 
 You can also pass it directly, in quotes so the shell leaves the `#` alone: `wh '<link>'`.
+
+When sending, `wh` also shows a shorter command that the recipient can run instead. It is the end
+of the link with a `.` in place of the `#`, so it needs no quotes: `wh <room>.<key>`. Treat it like
+the link: anyone who has it can open the files.
 
 To save somewhere else, use `-d`. The folder is created if it doesn't exist:
 

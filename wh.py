@@ -2,9 +2,10 @@
 """wh: send and receive files and folders through wormhole.app, end-to-end encrypted.
 
 send:     wh <folder-or-file>... [-n NAME] [-z] [-a] [-p] [-e 1h|2h|6h|12h|24h]
-             [-l 1|5|10|20|50|100] [--no-copy] [--split] [-v]
+             [-l 1|5|10|20|50|100] [-c] [--no-copy] [--split] [-v]
 receive:  wh            (then paste the link)
           wh '<link>' [-d FOLDER] [--raw] [-v]
+          wh <code>       (the end of the link, as shown when sending)
 needs:    python-cryptography (pacman -S python-cryptography, or pip install cryptography),
           gpg (only for password-protected files); on Linux also tar, wl-clipboard or xclip
 
@@ -32,6 +33,7 @@ Receiving derives the reader token from the link, then does the same in reverse.
 """
 import argparse
 import base64
+import colorsys
 import contextlib
 import getpass
 import glob
@@ -87,6 +89,8 @@ GNU_TAR = sys.platform.startswith("linux") and not os.environ.get("WH_PYTHON_TAR
 INDEX_MAGIC = "wh split file, version 1"
 
 LINK = re.compile(r"(?:https?://)?(?:www\.)?wormhole\.app/([\w-]+)/?(?:#([\w-]*)=*)?", re.ASCII)
+# the same without the address, as in "wh <room>.<key>"
+CODE = re.compile(r"([\w-]+)[.#]([\w-]{22})", re.ASCII)
 TAR_NAME = re.compile(r"\.(tar(\.\w+)?|tgz|tbz2?|txz|tzst)$", re.IGNORECASE)
 # names that mean a device on Windows, whatever the extension
 RESERVED = re.compile(r"con|prn|aux|nul|conin\$|conout\$|(com|lpt)[0-9¹²³]", re.IGNORECASE)
@@ -111,6 +115,8 @@ def is_terminal():
 
 
 VERBOSE = False
+ANIMATE = not os.environ.get("WH_NO_ANIMATION")
+OUTPUT = threading.RLock()  # held while writing, because bars are drawn from a thread
 TERMINAL = is_terminal()
 COLOR = TERMINAL and not os.environ.get("NO_COLOR")
 BOLD, DIM, RED, GREEN, YELLOW, CYAN = "1", "2", "31", "32", "33", "36"
@@ -121,12 +127,14 @@ def style(text, *codes):
 
 
 def log(*a):
-    try:
-        if Bar.active:
-            print("\r\033[K", end="", file=sys.stderr)
-        print(*a, file=sys.stderr, flush=True)
-    except OSError:
-        pass  # the terminal was closed, cleaning up still has to go on
+    with OUTPUT:
+        if Screen.active:
+            Screen.active.log(" ".join(map(str, a)))
+            return
+        try:
+            print(*a, file=sys.stderr, flush=True)
+        except OSError:
+            pass  # the terminal was closed, cleaning up still has to go on
 
 
 def step(text):
@@ -145,6 +153,12 @@ def detail(text):
     """Only shown with --verbose."""
     if VERBOSE:
         log(style(f"  {text}", DIM))
+
+
+def detail_path(name):
+    """Name a file being packed or unpacked, like tar -v does."""
+    if VERBOSE:
+        detail("/".join(safe_part(os.fsencode(p)) for p in name.rstrip("/").split("/")))
 
 
 def human(n):
@@ -184,11 +198,14 @@ def shorten(text, width):
     return text + "…"
 
 
-def box(title, rows, link=None, color=CYAN):
-    """A frame with (label, value) rows, and the link standing out at the top."""
+def box(title, rows, link=None, color=CYAN, command=None):
+    """A frame with (label, value) rows, and the link standing out at the top, with the
+    command that does the same below it."""
     room = columns() - 6
     pad = max((len(label) for label, _ in rows), default=0) + 2
     lines = [(link, style(link, BOLD, color)), ("", "")] if link else []
+    if command:  # never shortened, it has to be copied whole
+        lines[1:1] = [(f"or run:  {command}", style("or run:  ", DIM) + style(command, BOLD))]
     for label, value in rows:
         value = shorten(value, max(room - pad, 10))
         lines.append((f"{label:{pad}}{value}", style(f"{label:{pad}}", DIM) + value))
@@ -210,33 +227,245 @@ def box(title, rows, link=None, color=CYAN):
     log()
 
 
-class Bar:
-    """A progress bar, only drawn on a terminal. A passing one shows up if the work takes a
-    moment, and is wiped when done."""
+class Wormhole:
+    """The animation: a tunnel of rings that spiral into the middle when sending, and out of it
+    when receiving, changing colour as they go. Files fly along during the transfer."""
+    SHADES = " .:-=+*#%@"
+    TRIP = 2.6   # seconds a file takes
+    FILES = 5    # how many are on their way at once
+    LARGE, SMALL = ("┌─┐", "│≡│", "└─┘"), ("[≡]",)
+
+    def __init__(self, height, outward=False):
+        self.height, self.width, self.outward = height, self.width_for(height), outward
+        self.cells = []  # for each row, (distance from the middle, angle) of every cell
+        for y in range(height):
+            row = []
+            for x in range(self.width):
+                dx, dy = (x + 0.5 - self.width / 2) / (2 * height), (y + 0.5) / height * 2 - 1
+                row.append((math.hypot(dx, dy), math.atan2(dy, dx)))
+            self.cells.append(row)
+
+    @staticmethod
+    def width_for(height):
+        return 4 * height + 16  # the tunnel looks round, with room for files at the sides
+
+    def palette(self, t):
+        """The escape code for each shade at t seconds."""
+        codes = []
+        for level in range(len(self.SHADES)):
+            depth = level / (len(self.SHADES) - 1)
+            pulse = 0.85 + 0.15 * math.sin(2.5 * t)
+            rgb = colorsys.hsv_to_rgb((0.72 + t / 12 + 0.18 * depth) % 1, 0.9 - 0.45 * depth,
+                                      (0.35 + 0.65 * depth) * pulse)
+            if os.environ.get("COLORTERM") in ("truecolor", "24bit"):
+                codes.append("38;2;{};{};{}".format(*(round(c * 255) for c in rgb)))
+            else:
+                r, g, b = (round(c * 5) for c in rgb)
+                codes.append(f"38;5;{16 + 36 * r + 6 * g + b}")
+        return codes
+
+    def files(self, t, since):
+        """(row, column, character) of the files in flight, which began at since."""
+        for slot in range(self.FILES):
+            trip, share = divmod((t - since) / self.TRIP - slot / self.FILES, 1)
+            if trip < 0:
+                continue
+            near = 1 - share if self.outward else share  # 1 is in the middle
+            dist = 1.35 * (1 - near ** 2)
+            angle = (trip * self.FILES + slot) * 2.4 + 2.5 * near ** 2  # spread out evenly
+            x = self.width / 2 + dist * math.cos(angle) * 2 * self.height
+            y = self.height / 2 + dist * math.sin(angle) * self.height / 2
+            shape = (self.LARGE if dist > 0.7 else self.SMALL if dist > 0.35
+                     else ("▪",) if dist > 0.12 else ())
+            for i, line in enumerate(shape):
+                for j, char in enumerate(line):
+                    yield int(y) + i - len(shape) // 2, int(x) + j - len(line) // 2, char
+
+    def frame(self, t, since=None):
+        """The rows at t seconds, with files if a transfer has been going on since then."""
+        palette = self.palette(t)
+        flying = {(y, x): c for y, x, c in self.files(t, since)} if since is not None else {}
+        way = 1 if self.outward else -1
+        rows = []
+        for y, cells_ in enumerate(self.cells):
+            row, last = "", None
+            for x, (dist, angle) in enumerate(cells_):
+                char, code = flying.get((y, x)), "1;97"
+                if not char:
+                    level = 0
+                    if 0.13 < dist < 1:  # the log packs the rings closer towards the middle
+                        wave = math.sin(7 * math.log(dist) + 2 * angle - way * 5 * t)
+                        level = round((wave + 1) / 2 * min(1, (1 - dist) * 5)
+                                      * (len(self.SHADES) - 1))
+                    char, code = self.SHADES[level], palette[level]
+                if COLOR and char != " " and code != last:
+                    row += f"\033[0;{code}m"
+                    last = code
+                row += char
+            rows.append(row + ("\033[0m" if last else ""))
+        return rows
+
+
+class Screen:
+    """The part of the terminal being drawn: the animation at the top, below it everything
+    logged since it started, and the progress bar as the last line. Only one is active, and
+    only on a terminal."""
     active = None
 
-    def __init__(self, verb, total, passing=False):
-        self.verb, self.total, self.passing = verb, max(total, 1), passing
-        self.count, self.start, self.drawn = 0, time.monotonic(), 0
-        self.lock = threading.Lock()
-        self.tty = TERMINAL
+    def __init__(self, outward=False):
+        self.outward, self.lines, self.bar, self.wormhole = outward, [], None, None
+        self.keys, self.stop, self.began = Keys(), threading.Event(), time.monotonic()
+        self.since = None  # when the transfer began
+
+    @classmethod
+    def start(cls, outward=False):
+        if not TERMINAL or cls.active:
+            return
+        self = cls(outward)
+        self.keys.start()
+        with OUTPUT:
+            if ANIMATE and not VERBOSE:  # then other programs write to the terminal too
+                size = self.size()
+                for height in (11, 7):  # what sending shows below it takes about 24 lines
+                    if size.lines >= height + 25 or height == 7 and size.lines >= 16:
+                        if size.columns > Wormhole.width_for(height):
+                            self.wormhole = Wormhole(height, outward)
+                        break
+            if self.wormhole:
+                self.write("\033[?25l" + "".join(f"{row}\n" for row in self.picture()))
+            cls.active = self
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    @classmethod
+    def close(cls, erase=False):
+        """Stop drawing. The animation stays as a still picture, unless it has to be erased."""
+        self = cls.active
+        if not self:
+            return
+        self.stop.set()
+        self.keys.close()
+        self.thread.join(1)
+        with OUTPUT:
+            if erase:
+                self.erase()
+            elif self.wormhole:
+                self.since = None  # without files halfway
+                self.draw()
+            self.write("\033[?25h")
+            cls.active = None
+
+    @classmethod
+    @contextlib.contextmanager
+    def paused(cls):
+        """While something is asked, which needs the keyboard and an ordinary terminal."""
+        self = cls.active
+        cls.close(erase=True)
+        try:
+            yield
+        finally:
+            if self:
+                cls.start(self.outward)
+
+    @staticmethod
+    def size():
+        try:
+            return os.get_terminal_size(sys.stderr.fileno())
+        except (OSError, ValueError):
+            return os.terminal_size((80, 24))
+
+    @staticmethod
+    def write(text):
+        try:
+            sys.stderr.write(text)
+            sys.stderr.flush()
+        except OSError:
+            pass  # the terminal was closed, cleaning up still has to go on
+
+    def height(self, lines):
+        """How many rows lines take up, as long ones continue on the next."""
+        width = max(self.size().columns, 1)
+        return sum(max(1, math.ceil(cells(re.sub(r"\033\[[\d;]*m", "", line)) / width))
+                   for line in lines)
+
+    def picture(self):
+        now = time.monotonic()
+        since = None if self.since is None else self.since - self.began
+        return [*self.wormhole.frame(now - self.began, since), ""]
+
+    def fits(self, lines):
+        size = self.size()
+        return size.columns > self.wormhole.width \
+            and self.wormhole.height + 2 + self.height(lines) < size.lines
+
+    def erase(self):
+        """Take the animation away and move the rest up."""
+        if self.wormhole:
+            up = self.wormhole.height + 1 + self.height(self.lines)
+            self.write(f"\r\033[{up}A\033[J" + "".join(f"{line}\n" for line in self.lines))
+            self.wormhole = None
+        else:
+            self.write("\r\033[K")
+
+    def log(self, text):
+        """Add lines between the animation and the bar."""
+        lines = text.split("\n")
+        if self.wormhole:
+            if not self.fits(self.lines + lines):
+                self.erase()  # what scrolls off the screen can't be redrawn
+            self.lines += lines
+        self.write("\r\033[K" + "".join(f"{line}\n" for line in lines))
+        self.draw()
+
+    def draw(self):
+        out = ""
+        if self.wormhole and not self.fits(self.lines):
+            self.erase()  # the window was made smaller
+        if self.wormhole:
+            below = self.height(self.lines)
+            up = self.wormhole.height + 1 + below
+            out = f"\r\033[{up}A" + "".join(f"{row}\033[K\n" for row in self.picture())
+            out += f"\033[{below}B" if below else ""
+        bar = self.bar.line() if self.bar and self.bar.visible() else ""
+        # 2026 makes terminals that know it show the whole change at once
+        self.write(f"\033[?2026h{out}\r\033[K{bar}\033[?2026l")
+
+    def run(self):
+        while not self.stop.wait(0.07 if self.wormhole else 0.2):
+            with OUTPUT:
+                if not self.stop.is_set():
+                    self.draw()
+
+
+class Bar:
+    """A progress bar, only drawn on a terminal. Without a total it shows the time instead. A
+    passing one shows up if the work takes a moment, and is wiped when done. With files, they
+    fly through the animation meanwhile."""
+
+    def __init__(self, verb, total=None, passing=False, files=False):
+        self.verb, self.passing, self.files = verb, passing, files
+        self.total = total if total is None else max(total, 1)
+        self.count, self.start = 0, time.monotonic()
 
     def __enter__(self):
-        if not self.passing:
-            self.draw()
+        with OUTPUT:
+            if Screen.active:
+                Screen.active.bar = self
+                Screen.active.since = time.monotonic() if self.files else None
+                Screen.active.draw()
         return self
 
     def add(self, n):
-        with self.lock:
+        with OUTPUT:
             self.count += n
-            now = time.monotonic()
-            if now - self.drawn > 0.1 and (not self.passing or now - self.start > 0.5):
-                self.draw()
 
-    def draw(self, end=""):
-        if not self.tty:
-            return
+    def visible(self):
+        return not self.passing or time.monotonic() - self.start > 0.5
+
+    def line(self, end=False):
         took = max(time.monotonic() - self.start, 0.001)
+        if self.total is None:
+            return f"  {self.verb}  {int(took) // 60}:{int(took) % 60:02d}"
         share = min(self.count / self.total, 1)
         speed = self.count / took
         info = f" {share * 100:3.0f}%  {human(self.count)} of {human(self.total)}"
@@ -248,21 +477,86 @@ class Bar:
         size = min(30, columns() - len(self.verb) - len(info) - 4)
         full = round(size * share)
         bar = style("━" * full, GREEN) + style("━" * (size - full), DIM) if size >= 5 else ""
-        try:
-            print(f"\r\033[K  {self.verb} {bar}{info}", end=end, file=sys.stderr, flush=True)
-        except OSError:
-            return
-        self.drawn = time.monotonic()
-        Bar.active = self
+        return f"  {self.verb} {bar}{info}"
 
     def __exit__(self, *_):
-        with self.lock:
-            if self.passing:
-                if Bar.active:
-                    print("\r\033[K", end="", file=sys.stderr, flush=True)
-            else:
-                self.draw("\n")
-            Bar.active = None
+        with OUTPUT:
+            if Screen.active:
+                Screen.active.bar = Screen.active.since = None
+                if self.passing:
+                    Screen.active.draw()
+                else:
+                    Screen.active.log(self.line(end=True))
+
+
+def run_tar(cmd, out=None):
+    """Run tar, with what it has to say kept out of the animation. True if it worked."""
+    # -v lists the files on stdout, or on stderr if the tar itself goes to stdout
+    res = subprocess.run(cmd, stdout=out or sys.stderr, stderr=None if VERBOSE else subprocess.PIPE)
+    if res.stderr:
+        log(res.stderr.decode(errors="replace").rstrip())
+    return res.returncode == 0
+
+
+class Keys:
+    """Calls the function in actions for a key when it is pressed, while other work goes on.
+    Does nothing unless wh is in the foreground of a terminal."""
+
+    def __init__(self):
+        self.actions, self.stop = {}, threading.Event()
+        self.thread = self.saved = None
+
+    def foreground(self):
+        return WINDOWS or os.tcgetpgrp(sys.stdin.fileno()) == os.getpgrp()
+
+    def start(self):
+        try:
+            if not (TERMINAL and sys.stdin.isatty() and self.foreground()):
+                return
+            if not WINDOWS:
+                import termios
+                import tty
+                self.saved = termios.tcgetattr(sys.stdin)
+                tty.setcbreak(sys.stdin, termios.TCSADRAIN)  # no Enter needed, Ctrl-C still works
+        except (OSError, ValueError, ImportError):
+            return
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def read(self):
+        """The key pressed in the next moment, or None."""
+        if WINDOWS:
+            import msvcrt
+            if msvcrt.kbhit():
+                return msvcrt.getwch()
+            self.stop.wait(0.1)
+            return None
+        import select
+        fd = sys.stdin.fileno()
+        if select.select([fd], [], [], 0.2)[0]:
+            if self.foreground():
+                return os.read(fd, 1).decode(errors="replace")
+            self.stop.wait(0.5)  # moved to the background: the key is for the shell
+        return None
+
+    def run(self):
+        try:
+            while not self.stop.is_set():
+                action = self.actions.get((self.read() or "").lower())
+                if action:
+                    action()
+        except (OSError, ValueError):
+            pass  # the terminal is gone
+
+    def close(self):
+        self.stop.set()
+        if self.thread:
+            self.thread.join(1)
+        if self.saved:
+            import termios
+            with contextlib.suppress(OSError, termios.error):
+                if self.foreground():
+                    termios.tcsetattr(sys.stdin, termios.TCSADRAIN, self.saved)
 
 
 def b64(b: bytes) -> str:
@@ -275,11 +569,12 @@ def b64url(b: bytes) -> str:
 
 def ask(prompt):
     """Like input(), but prompts on stderr so stdout only ever has results."""
-    print(prompt, end="", file=sys.stderr, flush=True)
-    try:
-        return input().strip()
-    except (EOFError, KeyboardInterrupt):
-        sys.exit("\nwh: cancelled")
+    with Screen.paused():
+        print(prompt, end="", file=sys.stderr, flush=True)
+        try:
+            return input().strip()
+        except (EOFError, KeyboardInterrupt):
+            sys.exit("\nwh: cancelled")
 
 
 def result(future):
@@ -571,7 +866,7 @@ def upload(path, name, lifetime=None, max_downloads=None, start=0, size=None, on
             })
             bar.add(len(data))
 
-        with Bar("uploading", enc_len) as bar, ThreadPoolExecutor(PARALLEL) as pool:
+        with Bar("uploading", enc_len, files=True) as bar, ThreadPoolExecutor(PARALLEL) as pool:
             batch = []
             try:
                 for i, p in enumerate(pieces(encrypted(), plen)):
@@ -748,8 +1043,9 @@ def upload_split(path, name, lifetime=None, max_downloads=None, on_ready=None):
 # ---------- receiving ----------
 
 def parse_link(text):
-    """(room id, master key) if text is a wormhole.app link, else None."""
-    m = LINK.fullmatch(text.strip().strip("<>\"'"))
+    """(room id, master key) if text is a wormhole.app link or the code from one, else None."""
+    text = text.strip().strip("<>\"'")
+    m = LINK.fullmatch(text) or CODE.fullmatch(text.removeprefix("wh "))
     if not m:
         return None
     try:
@@ -759,6 +1055,11 @@ def parse_link(text):
     if len(key) != 16:
         sys.exit("wh: that link is incomplete: it must include everything after the #")
     return m[1], key
+
+
+def link_code(link):
+    """The short form of a link that wh also takes. It needs no quotes in a shell."""
+    return link.removeprefix(SITE + "/").replace("#", ".")
 
 
 def safe_part(raw: bytes) -> str:
@@ -791,18 +1092,20 @@ def open_room(rid, master):
     salt = base64.b64decode(request(f"{API}/room/{rid}/salt", errors=errors)["salt"])
     auth = {"Authorization": "Bearer sync-v1 " + b64(hkdf(master, salt, b"authentication", 16))}
     waiting = False
-    while True:
-        room = request(f"{API}/room/{rid}", headers=auth, errors=errors)
-        if room["cloudState"] == "upload-failed":
-            sys.exit("wh: this was never fully uploaded, so it only works in a browser while "
-                     "the sender keeps their page open")
-        if room["cloudState"] == "uploaded" and room.get("encryptedTorrentFile"):
-            break
-        if not waiting:
-            step("the sender is still uploading, waiting…")
-            waiting = True
-            errors[404] = errors[410] = "the sender stopped the upload, or the link expired"
-        time.sleep(5)
+    with contextlib.ExitStack() as animation:
+        while True:
+            room = request(f"{API}/room/{rid}", headers=auth, errors=errors)
+            if room["cloudState"] == "upload-failed":
+                sys.exit("wh: this was never fully uploaded, so it only works in a browser while "
+                         "the sender keeps their page open")
+            if room["cloudState"] == "uploaded" and room.get("encryptedTorrentFile"):
+                break
+            if not waiting:
+                step("the sender is still uploading, waiting…")
+                waiting = True
+                errors[404] = errors[410] = "the sender stopped the upload, or the link expired"
+                animation.enter_context(Bar("waiting", passing=True))
+            time.sleep(5)
     meta = decrypt_meta(master, salt, base64.b64decode(room["encryptedTorrentFile"]))
     return auth, bdecode(meta)[b"info"], room
 
@@ -865,7 +1168,7 @@ def download(rid, master, folder, into=None):
         del buf[:n]
         return out
 
-    with Bar("downloading", total) as bar, ThreadPoolExecutor(PARALLEL) as pool:
+    with Bar("downloading", total, files=True) as bar, ThreadPoolExecutor(PARALLEL) as pool:
         try:
             if into:
                 ece_decrypt(read, total, master, into)
@@ -905,18 +1208,21 @@ def decrypt(path, target, kind):
         return False
     cmd = ["gpg", "--quiet", "--yes", "--output", target]
     if kind == "key":  # encrypted to someone's key: gpg asks for whatever it needs
-        return subprocess.run(cmd + ["--decrypt", path]).returncode == 0
+        with Screen.paused():
+            return subprocess.run(cmd + ["--decrypt", path]).returncode == 0
     while True:
         try:
-            pw = getpass.getpass(f"password for {name} (empty to skip): ")
+            with Screen.paused():
+                pw = getpass.getpass(f"password for {name} (empty to skip): ")
         except (EOFError, KeyboardInterrupt):
             log()
             return False
         if not pw:
             return False
         step("decrypting…")
-        res = subprocess.run(cmd + GPG_PASSWORD + ["--decrypt", path],
-                             input=pw.encode() + b"\n", capture_output=True)
+        with Bar("decrypting", passing=True):
+            res = subprocess.run(cmd + GPG_PASSWORD + ["--decrypt", path],
+                                 input=pw.encode() + b"\n", capture_output=True)
         if res.returncode == 0:
             return True
         err = res.stderr.decode(errors="replace").strip()
@@ -929,13 +1235,14 @@ TAR_ERRORS = (tarfile.TarError, OSError, EOFError, ValueError, zlib.error)
 def untar(path, folder):
     """Unpack a tar into folder, never outside it. False if that didn't work out."""
     if GNU_TAR:
-        return subprocess.run(["tar", "-xf", path, "-C", folder, "--no-same-owner",
-                               "--no-same-permissions"]).returncode == 0
+        return run_tar(["tar", "-xvf" if VERBOSE else "-xf", path, "-C", folder,
+                        "--no-same-owner", "--no-same-permissions"])
     if not hasattr(tarfile, "data_filter"):
         warn("unpacking tars safely needs a newer Python")
         return False
 
     def check(member, dest):
+        detail_path(member.name)
         try:
             return tarfile.data_filter(member, dest)
         except (tarfile.AbsoluteLinkError, tarfile.LinkOutsideDestinationError,
@@ -983,6 +1290,7 @@ def unzip(path, folder):
                 return False
             for i in items:
                 # extract() keeps everything inside folder, but drops these two
+                detail_path(i.filename)
                 out = z.extract(i, folder)
                 mode = i.external_attr >> 16
                 if not i.is_dir():
@@ -1015,7 +1323,8 @@ def unpack(path, tmp):
     if (encrypted or TAR_NAME.search(path)) and is_tar(path):
         step(f"unpacking {os.path.basename(path)}…")
         folder = tempfile.mkdtemp(dir=tmp)
-        unpacked = untar(path, folder)
+        with Bar("unpacking", passing=True):
+            unpacked = untar(path, folder)
         os.chmod(folder, 0o700)  # a "." entry in the tar can change this
         if unpacked:
             return [os.path.join(folder, n) for n in sorted(os.listdir(folder))]
@@ -1023,7 +1332,9 @@ def unpack(path, tmp):
     elif is_zip(path, encrypted):
         step(f"unpacking {os.path.basename(path)}…")
         folder = tempfile.mkdtemp(dir=tmp)
-        if unzip(path, folder):
+        with Bar("unpacking", passing=True):
+            unpacked = unzip(path, folder)
+        if unpacked:
             return [os.path.join(folder, n) for n in sorted(os.listdir(folder))]
         warn("not unpacked, keeping the zip")
     return [path]
@@ -1212,21 +1523,26 @@ def write_zip(sources, out):
     """Zip sources into the path or pipe out."""
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as z:
         for path, name in walk(sources):
+            detail_path(name)
             z.write(path, name)
 
 
 def write_tar(sources, out):
     """tar.gz sources into the path or pipe out, without needing a tar program."""
+    def show(member):
+        detail_path(member.name)
+        return member
+
     with open(out, "wb") if isinstance(out, str) else contextlib.nullcontext(out) as f, \
             gzip.GzipFile("", "wb", compresslevel=6, fileobj=f) as z, \
             tarfile.open(fileobj=z, mode="w|") as t:
         for src in sources:
-            t.add(src, os.path.basename(src))
+            t.add(src, os.path.basename(src), filter=show)
 
 
 def pack(sources, target, password=None, as_zip=False):
     """Write a tar or zip of sources to target, piped through gpg if a password is given."""
-    tar = ["tar", "-czf", "-" if password else target]
+    tar = ["tar", "-czvf" if VERBOSE else "-czf", "-" if password else target]
     for src in sources:  # --add-file also copes with names starting with "-"
         tar += ["-C", os.path.dirname(src), "--add-file=" + os.path.basename(src)]
 
@@ -1239,7 +1555,7 @@ def pack(sources, target, password=None, as_zip=False):
                 warn(e)
                 return False
         detail(shlex.join(tar))
-        return subprocess.run(tar, stdout=out if password else None).returncode == 0
+        return run_tar(tar, out if password else None)
 
     if not password:
         if not write(target):
@@ -1251,7 +1567,7 @@ def pack(sources, target, password=None, as_zip=False):
         ["gpg", "--quiet", "--yes", *GPG_PASSWORD,
          "--cipher-algo", "AES256", "--s2k-digest-algo", "SHA512", "--s2k-count", "65011712",
          "--compress-algo", "none", "--output", target, "--symmetric"],
-        stdin=subprocess.PIPE)
+        stdin=subprocess.PIPE, stderr=None if VERBOSE else subprocess.PIPE)
     packed = False
     try:
         gpg.stdin.write(password.encode() + b"\n")
@@ -1260,6 +1576,9 @@ def pack(sources, target, password=None, as_zip=False):
         gpg.stdin.close()
     except OSError:
         packed = False  # gpg stopped early
+    said = b"" if VERBOSE else gpg.stderr.read()
+    if said:
+        log(said.decode(errors="replace").rstrip())
     if gpg.wait() or not packed:
         sys.exit("wh: packing failed, nothing uploaded")
 
@@ -1284,12 +1603,18 @@ def describe(sources):
     return items
 
 
-def copy_to_clipboard(text):
+def clipboard_command():
+    """The command that copies its input to the clipboard, or None."""
     for cmd in (["clip"],) if WINDOWS else (["wl-copy"], ["xclip", "-selection", "clipboard"]):
         if shutil.which(cmd[0]):
-            subprocess.run(cmd, input=text.encode(), check=False)
-            return True
-    return False
+            return cmd
+    return None
+
+
+def copy_to_clipboard(text):
+    cmd = clipboard_command()
+    return bool(cmd) and subprocess.run(cmd, input=text.encode(), check=False,
+                                       stderr=subprocess.DEVNULL).returncode == 0
 
 
 def main():
@@ -1298,7 +1623,7 @@ def main():
         epilog="Run wh on its own to paste a link and receive into the current folder, or the one given with -d.")
     ap.add_argument("paths", nargs="*", metavar="path-or-link",
                     help="files and/or folders to send (more than one are combined into a "
-                         "single archive), or one wormhole.app link to receive")
+                         "single archive), or one wormhole.app link or code to receive")
     ap.add_argument("-n", "--name", help="name for the tar or zip (the extension is added)")
     ap.add_argument("-z", "--zip", action="store_true", help="make a zip instead of a tar")
     ap.add_argument("-a", "--as-is", action="store_true",
@@ -1307,29 +1632,40 @@ def main():
                     help="encrypt the tar or zip with a password (you are prompted for it)")
     ap.add_argument("-e", "--expire", choices=EXPIRE, help="link lifetime (server default if omitted)")
     ap.add_argument("-l", "--limit", type=int, choices=sorted(LIMITS), help="max downloads")
+    ap.add_argument("-c", "--copy-command", action="store_true",
+                    help="copy the wh command for the recipient instead of the link")
     ap.add_argument("--no-copy", action="store_true", help="don't touch the clipboard")
+    ap.add_argument("--no-animation", action="store_true", help="only show the progress bar")
     ap.add_argument("-d", "--dir", metavar="FOLDER",
                     help="when receiving, the folder to save into (default: the current one); "
                          "created if it doesn't exist")
     ap.add_argument("--raw", action="store_true",
                     help="when receiving, save files as they are: no decrypting or unpacking")
     ap.add_argument("-v", "--verbose", action="store_true",
-                    help="also show requests, commands and other details")
+                    help="also show requests, commands, the files being packed or unpacked "
+                         "and other details")
     ap.add_argument("--split", action="store_true",
                     help=f"split anything over {human(MAX_CLOUD)} without asking; the recipient "
                          "then needs wh too")
     a = ap.parse_args()
-    global VERBOSE
+    global VERBOSE, ANIMATE
     VERBOSE = a.verbose
+    ANIMATE = ANIMATE and not a.no_animation
+    if a.copy_command and a.no_copy:
+        ap.error("-c and --no-copy don't go together")
 
     link = None
     if len(a.paths) == 1:
-        link = parse_link(a.paths[0])
-    elif any(LINK.fullmatch(p) for p in a.paths):
+        # a file can be named like a code, and then the file is meant
+        if not (CODE.fullmatch(a.paths[0]) and os.path.lexists(a.paths[0])):
+            link = parse_link(a.paths[0])
+    elif any(LINK.fullmatch(p) or CODE.fullmatch(p) and not os.path.lexists(p)
+             for p in a.paths):
         ap.error("give one link on its own to receive")
     if (link or not a.paths) and (a.name is not None or a.password or a.expire
-                                  or a.limit or a.split or a.zip or a.as_is):
-        ap.error("-n, -z, -a, -p, -e, -l and --split only apply when sending files or folders")
+                                  or a.limit or a.split or a.zip or a.as_is
+                                  or a.copy_command):
+        ap.error("-n, -z, -a, -p, -e, -l, -c and --split only apply when sending files or folders")
     if a.dir is not None:
         if a.paths and not link:
             ap.error("-d only applies when receiving")
@@ -1346,6 +1682,7 @@ def main():
                 os.makedirs(a.dir, exist_ok=True)
             except OSError as e:
                 sys.exit(f"wh: {e}")
+        Screen.start(outward=True)
         return receive(*link, raw=a.raw, into=a.dir)
     if a.raw:
         ap.error("--raw only applies when receiving")
@@ -1371,6 +1708,7 @@ def main():
 
     # /tmp is often kept in memory, which is no place for a big tar
     on_disk = "/var/tmp" if "TMPDIR" not in os.environ and os.access("/var/tmp", os.W_OK) else None
+    Screen.start()
     with tempfile.TemporaryDirectory(prefix="wh-", dir=on_disk) as tmp:
         files, split = None, False
         if len(sources) == 1 and os.path.isfile(sources[0]) and a.name is None \
@@ -1384,7 +1722,8 @@ def main():
         else:
             target = os.path.join(tmp, name)
             step("packing…")
-            pack(sources, target, password, as_zip)
+            with Bar("packing", passing=True):
+                pack(sources, target, password, as_zip)
         if files:
             sizes = [os.path.getsize(path) for path, _ in files]
             size = sum(sizes)
@@ -1398,6 +1737,7 @@ def main():
                 return use_website(sources, target if password else None)
 
         def share(url, info):
+            command = f"wh {link_code(url)}"
             rows = listing(describe(sources))
             shown = safe_part(os.fsencode(name))
             if files:
@@ -1412,15 +1752,28 @@ def main():
                 rows.append(("Downloads", f"up to {info['downloads']}"))
             if password:
                 rows.append(("Password", "yes, send it separately from the link"))
-            box("Your link", rows, url, GREEN)
+            box("Your link", rows, url, GREEN, command)
             if not (sys.stdout.isatty() and sys.stderr.isatty()):
                 print(url, flush=True)  # for scripts; on a terminal the box has it
-            if not a.no_copy and copy_to_clipboard(url):
-                done("link copied to clipboard")
+
+            def copy(text, what):
+                if copy_to_clipboard(text):
+                    done(f"{what} copied to clipboard")
+                    return True
+                return False
+
+            if not a.no_copy and (copy(command, "command") if a.copy_command
+                                  else copy(url, "link")):
                 if shutil.which("notify-send"):
-                    subprocess.run(["notify-send", "Wormhole link copied", url], check=False)
+                    subprocess.run(["notify-send", "Wormhole link copied", url], check=False,
+                                   stderr=subprocess.DEVNULL)
             if not split:
                 step("you can share it now, but keep this running until the upload is done")
+                if clipboard_command() and Screen.active and Screen.active.keys.thread:
+                    Screen.active.keys.actions = {"c": lambda: copy(command, "command"),
+                                                  "l": lambda: copy(url, "link")}
+                    log(f"  press {style('c', BOLD, CYAN)} to copy the command, or "
+                        f"{style('l', BOLD, CYAN)} for the link")
 
         options = {"lifetime": EXPIRE.get(a.expire), "max_downloads": a.limit, "on_ready": share}
         if split:
@@ -1455,3 +1808,5 @@ if __name__ == "__main__":
             raise
         log(style(e.code, RED))
         sys.exit(1)
+    finally:
+        Screen.close()
