@@ -36,9 +36,9 @@ On Arch, install the Python dependency with `sudo pacman -S python-cryptography`
 You need [Python](https://www.python.org/downloads/) 3.12 or newer. In PowerShell:
 
 ```powershell
-py -m pip install cryptography
 git clone https://github.com/jones-sam/wormhole.git
 cd wormhole
+py -m pip install -r requirements.txt
 # add this folder to your PATH, then open a new terminal
 [Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path", "User") + ";$PWD", "User")
 ```
