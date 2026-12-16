@@ -84,6 +84,7 @@ PART = MAX_CLOUD * 10 // 11  # 5 GB, leaves room for the encryption overhead
 SITE_MAX = 10e9              # the website's own limit, above MAX_CLOUD it is peer-to-peer
 REPO = "https://github.com/jones-sam/wormhole"
 WINDOWS = os.name == "nt"
+MAC = sys.platform == "darwin"
 # other systems have a different tar or none, so there Python does it
 GNU_TAR = sys.platform.startswith("linux") and not os.environ.get("WH_PYTHON_TAR")
 INDEX_MAGIC = "wh split file, version 1"
@@ -937,8 +938,8 @@ def use_website(sources, packed):
         log(f"  {src}")
     if WINDOWS:
         os.startfile(SITE)
-    elif shutil.which("xdg-open"):
-        subprocess.run(["xdg-open", SITE], check=False,
+    elif shutil.which("open" if MAC else "xdg-open"):
+        subprocess.run(["open" if MAC else "xdg-open", SITE], check=False,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -1605,7 +1606,8 @@ def describe(sources):
 
 def clipboard_command():
     """The command that copies its input to the clipboard, or None."""
-    for cmd in (["clip"],) if WINDOWS else (["wl-copy"], ["xclip", "-selection", "clipboard"]):
+    for cmd in (["clip"],) if WINDOWS else (["pbcopy"],) if MAC else (
+            ["wl-copy"], ["xclip", "-selection", "clipboard"]):
         if shutil.which(cmd[0]):
             return cmd
     return None

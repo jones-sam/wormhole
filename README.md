@@ -10,7 +10,7 @@ the website, so it could stop working if that changes.
 
 ## Install
 
-`wh` is a single Python script for Linux and Windows.
+`wh` is a single Python script for Linux, macOS and Windows.
 
 ### Linux
 
@@ -30,6 +30,21 @@ ln -s "$PWD/wh.py" ~/.local/bin/wh   # ~/.local/bin must be on your PATH
 ```
 
 On Arch, install the Python dependency with `sudo pacman -S python-cryptography`.
+
+### macOS
+
+`wh` should work on macOS, but hasn't been tested on a Mac yet. With [Homebrew](https://brew.sh):
+
+```sh
+brew install python cryptography     # add gnupg for password-protected files
+git clone https://github.com/jones-sam/wormhole.git
+cd wormhole
+chmod +x wh.py
+mkdir -p ~/.local/bin
+ln -s "$PWD/wh.py" ~/.local/bin/wh   # ~/.local/bin must be on your PATH
+```
+
+Apple's own Python is often too old to unpack tars safely. `wh` then saves the tar as it is.
 
 ### Windows
 
