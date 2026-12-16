@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """wh: send and receive files and folders through wormhole.app, end-to-end encrypted.
 
-send:     wh <folder-or-file>... [-n NAME] [-p] [-e 1h|2h|6h|12h|24h]
+send:     wh <folder-or-file>... [-n NAME] [-z] [-u] [-p] [-e 1h|2h|6h|12h|24h]
              [-l 1|5|10|20|50|100] [--no-copy] [--split]
 receive:  wh            (then paste the link)
           wh '<link>' [--raw]
@@ -9,11 +9,12 @@ needs:    python-cryptography (pacman -S python-cryptography), tar, wl-clipboard
           gpg (only for password-protected files)
 
 Sending tars folders (a single file goes as is), uploads, prints the share link and copies
-it to the clipboard. With -p the tar is also encrypted with a password (gpg, AES-256), so
-the link alone is not enough to open it.
+it to the clipboard. -z makes a zip instead of a tar and -u leaves out the compression. With
+-p the tar or zip is also encrypted with a password (gpg, AES-256), so the link alone is not
+enough to open it.
 
-Receiving saves into the current folder. Tars are unpacked and gpg files decrypted, asking
-for the password, whether or not they were made with this script. Nothing is overwritten.
+Receiving saves into the current folder. Tars and zips are unpacked and gpg files decrypted,
+asking for the password, whether or not they were made with this script. Nothing is overwritten.
 
 Wormhole stores at most 5.5 GB per link. Anything bigger is split, after asking, into
 several uploads plus a small index that lists them; the link to the index is the one to
@@ -38,6 +39,7 @@ import re
 import secrets
 import shlex
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -45,6 +47,8 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import zipfile
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 
 from cryptography.exceptions import InvalidTag
@@ -397,6 +401,19 @@ def use_website(sources, packed):
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def unpack_command(name):
+    """Shell command to unpack one of our archives without wh, or None."""
+    q = shlex.quote(name)
+    if name.endswith((".tar.gz.gpg", ".tar.gpg")):
+        return f"gpg -d {q} | tar -x{'z' if name.endswith('.gz.gpg') else ''}"
+    if name.endswith(".zip.gpg"):
+        z = shlex.quote(name[:-len(".gpg")])
+        return f"gpg -o {z} -d {q} && unzip {z}"
+    if name.endswith((".tar.gz", ".tar")):
+        return f"tar -xf {q}"
+    return f"unzip {q}" if name.endswith(".zip") else None
+
+
 def make_index(name, size, parts, expires):
     """Text that wh can parse and a person can follow. parts is a list of (size, link)."""
     name = safe_part(name.encode(errors="replace"))
@@ -404,10 +421,9 @@ def make_index(name, size, parts, expires):
     joined, q = "+".join(f'"{f}"' for f in files), shlex.quote(name)
     steps = [f"Linux or Mac:  cat {' '.join(map(shlex.quote, files))} > {q}",
              f'     Windows:       copy /b {joined} "{name}"']
-    if name.endswith(".tar.gz.gpg"):
-        steps.append(f"  3. Unpack it, with the password:  gpg -d {q} | tar -xz")
-    elif name.endswith(".tar.gz"):
-        steps.append(f"  3. Unpack it:  tar -xzf {q}")
+    command = unpack_command(name)
+    if command:
+        steps.append(f"  3. Unpack it:  {command}")
     lines = [INDEX_MAGIC, "",
              f"{name} was too big for one link, so it was sent in {len(parts)} parts.", "",
              f"The easy way: install wh from {REPO}",
@@ -638,8 +654,44 @@ def is_tar(path):
     return res.returncode == 0 and bool(res.stdout)
 
 
+def is_zip(path, encrypted):
+    """Going by the name too, because documents and apps are often zips inside."""
+    ext = os.path.splitext(path)[1].lower()
+    return (ext == ".zip" or encrypted and not ext) and zipfile.is_zipfile(path)
+
+
+def unzip(path, folder):
+    """Unpack a zip into folder. False if that didn't work out."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            items = z.infolist()
+            if any(i.flag_bits & 1 for i in items):
+                log("this zip has its own password, which wh can't open")
+                return False
+            if sum(i.file_size for i in items) > shutil.disk_usage(folder).free:
+                log("not enough disk space to unpack this")
+                return False
+            for i in items:
+                # extract() keeps everything inside folder, but drops these two
+                out = z.extract(i, folder)
+                mode = i.external_attr >> 16
+                if not i.is_dir():
+                    if mode & 0o111 and not stat.S_ISLNK(mode):
+                        os.chmod(out, os.stat(out).st_mode | mode & 0o111)
+                    try:
+                        when = time.mktime((*i.date_time, 0, 0, -1))
+                        os.utime(out, (when, when))
+                    except (ValueError, OverflowError):
+                        pass  # nonsense date
+        return True
+    except (zipfile.BadZipFile, NotImplementedError, OSError, ValueError, EOFError,
+            RuntimeError, zlib.error) as e:
+        log(f"wh: {e}")
+        return False
+
+
 def unpack(path, tmp):
-    """Decrypt and untar path as far as possible. Returns the paths to keep."""
+    """Decrypt and untar or unzip path as far as possible. Returns the paths to keep."""
     encrypted = False
     kind = gpg_kind(path)
     if kind:
@@ -660,6 +712,12 @@ def unpack(path, tmp):
         if res.returncode == 0:
             return [os.path.join(folder, n) for n in sorted(os.listdir(folder))]
         log("unpacking failed, keeping the tar")
+    elif is_zip(path, encrypted):
+        log(f"unpacking {os.path.basename(path)}…")
+        folder = tempfile.mkdtemp(dir=tmp)
+        if unzip(path, folder):
+            return [os.path.join(folder, n) for n in sorted(os.listdir(folder))]
+        log("not unpacked, keeping the zip")
     return [path]
 
 
@@ -779,19 +837,19 @@ def password_pipe(password):
     return r
 
 
-def archive_name(name):
-    """Turn a user-supplied name into <name>.tar.gz."""
-    for ext in (".tar.gz", ".tgz", ".tar"):
-        if name.lower().endswith(ext):
-            name = name[:-len(ext)]
+def archive_name(name, ext):
+    """Turn a user-supplied name into <name><ext>."""
+    for old in (".tar.gz", ".tgz", ".tar", ".zip"):
+        if name.lower().endswith(old):
+            name = name[:-len(old)]
             break
     if not name or "/" in name or not name.isprintable():
         sys.exit("wh: --name must be a plain, non-empty file name")
-    return name + ".tar.gz"
+    return name + ext
 
 
 def resolve_sources(paths):
-    """Real paths, without repeats. Items sit at the top level of the tar, so names must differ."""
+    """Real paths, without repeats. Items sit at the top level of the archive, so names must differ."""
     by_name = {}
     for p in paths:
         src = os.path.realpath(p)
@@ -808,7 +866,7 @@ def ask_password():
     if not shutil.which("gpg"):
         sys.exit("wh: --password needs gpg")
     try:
-        pw = getpass.getpass("password for the tar: ")
+        pw = getpass.getpass("password: ")
         if not pw:
             sys.exit("wh: empty password")
         if getpass.getpass("repeat password: ") != pw:
@@ -818,27 +876,67 @@ def ask_password():
     return pw
 
 
-def pack(sources, target, password=None):
-    """Write a .tar.gz of sources to target, piped through gpg if a password is given."""
-    cmd = ["tar", "-czf", "-" if password else target]
+def write_zip(sources, out, compress):
+    """Zip sources into the path or pipe out. Links are replaced by the file they point to,
+    because not every system can unpack them."""
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED if compress else zipfile.ZIP_STORED,
+                         strict_timestamps=False) as z:
+        def add(path, name):
+            if os.path.isfile(path) or os.path.isdir(path) and not os.path.islink(path):
+                z.write(path, name)
+            else:
+                log(f"leaving out {safe_part(os.fsencode(os.path.basename(path)))}: "
+                    "a zip can't hold this kind of file or link")
+
+        def fail(e):
+            raise e
+
+        for src in sources:
+            parent = os.path.dirname(src)
+            add(src, os.path.relpath(src, parent))
+            if not os.path.isdir(src):
+                continue
+            for folder, dirs, files in os.walk(src, onerror=fail):
+                for n in sorted(dirs + files):
+                    path = os.path.join(folder, n)
+                    add(path, os.path.relpath(path, parent))
+
+
+def pack(sources, target, password=None, as_zip=False, compress=True):
+    """Write a tar or zip of sources to target, piped through gpg if a password is given."""
+    tar = ["tar", "-c" + ("z" if compress else "") + "f", "-" if password else target]
     for src in sources:  # --add-file also copes with names starting with "-"
-        cmd += ["-C", os.path.dirname(src), "--add-file=" + os.path.basename(src)]
+        tar += ["-C", os.path.dirname(src), "--add-file=" + os.path.basename(src)]
+
+    def write(out):  # out is a path or a pipe
+        if as_zip:
+            try:
+                write_zip(sources, out, compress)
+                return True
+            except (OSError, ValueError) as e:
+                log(f"wh: {e}")
+                return False
+        return subprocess.run(tar, stdout=out if password else None).returncode == 0
+
     if not password:
-        if subprocess.run(cmd).returncode:
-            sys.exit("wh: tar failed, nothing uploaded")
+        if not write(target):
+            sys.exit("wh: packing failed, nothing uploaded")
         return
 
-    # piped straight into gpg, so the unencrypted tar is never written to disk
+    # piped straight into gpg, so the unencrypted archive is never written to disk
     r = password_pipe(password)
-    tar = subprocess.Popen(cmd, stdout=subprocess.PIPE)
-    gpg = subprocess.run(
+    gpg = subprocess.Popen(
         ["gpg", "--quiet", "--yes", *GPG_PASSWORD, "--passphrase-fd", str(r),
          "--cipher-algo", "AES256", "--s2k-digest-algo", "SHA512", "--s2k-count", "65011712",
          "--compress-algo", "none", "--output", target, "--symmetric"],
-        stdin=tar.stdout, pass_fds=(r,))
+        stdin=subprocess.PIPE, pass_fds=(r,))
     os.close(r)
-    tar.stdout.close()
-    if tar.wait() or gpg.returncode:
+    packed = write(gpg.stdin)
+    try:
+        gpg.stdin.close()
+    except OSError:
+        packed = False  # gpg stopped early
+    if gpg.wait() or not packed:
         sys.exit("wh: packing failed, nothing uploaded")
 
 
@@ -856,10 +954,13 @@ def main():
         epilog="Run wh on its own to paste a link and receive into the current folder.")
     ap.add_argument("paths", nargs="*", metavar="path-or-link",
                     help="files and/or folders to send (more than one are combined into a "
-                         "single tar), or one wormhole.app link to receive")
-    ap.add_argument("-n", "--name", help="name for the tar (.tar.gz is added)")
+                         "single archive), or one wormhole.app link to receive")
+    ap.add_argument("-n", "--name", help="name for the tar or zip (the extension is added)")
+    ap.add_argument("-z", "--zip", action="store_true", help="make a zip instead of a tar")
+    ap.add_argument("-u", "--uncompressed", action="store_true",
+                    help="don't compress: quicker for photos, videos and the like")
     ap.add_argument("-p", "--password", action="store_true",
-                    help="encrypt the tar with a password (you are prompted for it)")
+                    help="encrypt the tar or zip with a password (you are prompted for it)")
     ap.add_argument("-e", "--expire", choices=EXPIRE, help="link lifetime (server default if omitted)")
     ap.add_argument("-l", "--limit", type=int, choices=sorted(LIMITS), help="max downloads")
     ap.add_argument("--no-copy", action="store_true", help="don't touch the clipboard")
@@ -876,8 +977,8 @@ def main():
     elif any(LINK.fullmatch(p) for p in a.paths):
         ap.error("give one link on its own to receive")
     if (link or not a.paths) and (a.name is not None or a.password or a.expire
-                                  or a.limit or a.split):
-        ap.error("-n, -p, -e, -l and --split only apply when sending files or folders")
+                                  or a.limit or a.split or a.zip or a.uncompressed):
+        ap.error("-n, -z, -u, -p, -e, -l and --split only apply when sending files or folders")
     if not a.paths:
         link = parse_link(ask("paste a wormhole.app link: "))
         if not link:
@@ -889,12 +990,14 @@ def main():
 
     sources = resolve_sources(a.paths)
     first = os.path.basename(sources[0])
+    as_zip = a.zip or (a.name or "").lower().endswith(".zip")
+    ext = ".zip" if as_zip else ".tar" if a.uncompressed else ".tar.gz"
     if a.name is not None:
-        name = archive_name(a.name)
+        name = archive_name(a.name, ext)
     elif len(sources) == 1:
-        name = first + ".tar.gz"
+        name = first + ext
     else:
-        name = time.strftime("wormhole-%Y%m%d-%H%M%S.tar.gz")
+        name = time.strftime("wormhole-%Y%m%d-%H%M%S") + ext
     password = ask_password() if a.password else None
     if password:
         name += ".gpg"
@@ -902,12 +1005,13 @@ def main():
     # /tmp is often kept in memory, which is no place for a big tar
     on_disk = "/var/tmp" if "TMPDIR" not in os.environ and os.access("/var/tmp", os.W_OK) else None
     with tempfile.TemporaryDirectory(prefix="wh-", dir=on_disk) as tmp:
-        if len(sources) == 1 and os.path.isfile(sources[0]) and a.name is None and not password:
+        if len(sources) == 1 and os.path.isfile(sources[0]) and a.name is None \
+                and not password and not as_zip:
             name, target = first, sources[0]  # a lone file goes up as is
         else:
             target = os.path.join(tmp, name)
             log(f"packing {', '.join(map(os.path.basename, sources))}…")
-            pack(sources, target, password)
+            pack(sources, target, password, as_zip, not a.uncompressed)
         send, size = upload, os.path.getsize(target)
         if needs_split(size):
             if not a.split and not choose_split(name, size):
@@ -925,7 +1029,7 @@ def main():
             log("send the password separately from the link")
     elif password:
         log("send the password separately from the link. They can receive it with wh, or unpack with:")
-        log(f"  gpg -d {shlex.quote(name)} | tar -xz")
+        log(f"  {unpack_command(name)}")
     print(url)
 
 

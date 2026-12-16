@@ -33,14 +33,18 @@ On Arch, install the Python dependency with `sudo pacman -S python-cryptography`
 wh report.pdf                       # one file, uploaded as is
 wh photos/                          # a folder, as photos.tar.gz
 wh photos/ notes.txt -n holiday     # several items in one tar, holiday.tar.gz
+wh photos/ -z                       # a zip instead, photos.zip
+wh photos/ -u                       # no compression, photos.tar
 wh photos/ -p                       # also encrypt the tar with a password
 wh photos/ -e 1h -l 5               # expire after 1 hour or 5 downloads
 ```
 
 | Option | What it does |
 | --- | --- |
-| `-n`, `--name NAME` | Name for the tar; `.tar.gz` is added |
-| `-p`, `--password` | Encrypt the tar with a password, which you are prompted for |
+| `-n`, `--name NAME` | Name for the tar or zip; the extension is added |
+| `-z`, `--zip` | Make a zip instead of a tar, for recipients who can't easily open tars |
+| `-u`, `--uncompressed` | Don't compress; quicker for photos, videos and other compressed files |
+| `-p`, `--password` | Encrypt the tar or zip with a password, which you are prompted for |
 | `-e`, `--expire` | Link lifetime: `1h`, `2h`, `6h`, `12h` or `24h` |
 | `-l`, `--limit` | Maximum downloads: `1`, `5`, `10`, `20`, `50` or `100` |
 | `--split` | Split anything over 5.5 GB [without asking](#files-over-55-gb) |
@@ -53,6 +57,10 @@ Recipients can use `wh` or open the link in a browser. If you used `-p` and they
 gpg -d holiday.tar.gz.gpg | tar -xz
 ```
 
+A zip opens by double-clicking on Windows and macOS. With `-p` it becomes a `.zip.gpg`, which
+needs `wh` or `gpg` to open. Links inside a zip are replaced by the files they point to; links
+to folders are left out.
+
 ## Receive
 
 Go to the folder you want the files in, run `wh`, and paste the link:
@@ -64,8 +72,9 @@ paste a wormhole.app link: https://wormhole.app/…#…
 
 You can also pass it directly, in quotes so the shell leaves the `#` alone: `wh '<link>'`.
 
-- Tars are unpacked, and `gpg` files are decrypted after asking for the password. They don't
-  have to be made with `wh`, and links created on the website work too.
+- Tars and zips are unpacked, and `gpg` files are decrypted after asking for the password. They don't
+  have to be made with `wh`, and links created on the website work too. Zips with a password
+  of their own are saved as they are.
 - If you skip the password or something can't be unpacked, you get the file as it was sent.
 - Nothing is overwritten. If a name is taken, the new one becomes `photos (1)`.
 - `--raw` saves exactly what was sent, with no decrypting or unpacking.
@@ -90,9 +99,9 @@ and `-l 1`. Unpacking can temporarily take up to three times the size of the dow
 
 ## How it works
 
-1. Folders, multiple items, and anything with `-n` or `-p` are packed into a `.tar.gz`.
-   With `-p`, the tar is piped straight through `gpg` (AES-256), so the unencrypted tar is
-   never written to disk.
+1. Folders, multiple items, and anything with `-n`, `-z` or `-p` are packed into a `.tar.gz`,
+   `.tar` or `.zip`. With `-p`, that is piped straight through `gpg` (AES-256), so the
+   unencrypted version is never written to disk.
 2. `wh` generates a random 128-bit key and encrypts the file with AES-128-GCM
    ([RFC 8188](https://www.rfc-editor.org/rfc/rfc8188)).
 3. It creates a room on wormhole.app and attaches an encrypted description of the file,
