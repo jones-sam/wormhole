@@ -173,6 +173,30 @@ Notes can be up to 500 characters. They are encrypted like the files. With `-p` 
 encrypted with the password: `wh` asks for it before the download, shows the note, and uses the
 same password for the files. In a browser it is then a `note.txt.gpg`, which `gpg -d` can open.
 
+## Links you have sent
+
+```sh
+wh --list                           # the links that haven't expired
+wh --delete 9oZlzn                  # take one back, so nobody can download it any more
+wh --change 9oZlzn -e 1h            # expire 1 hour after it was sent
+wh --change 9oZlzn -l 5             # allow 5 downloads in all
+```
+
+`--delete` and `--change` take the link, the code that `wh` showed when sending, or just the first
+part of it, as `--list` does. Split files are handled as one, with all their parts.
+
+The new lifetime counts from when you sent the link, not from now, and the new limit includes
+downloads that were already used. If that means the link ends right away, `wh` asks first.
+
+**Anyone who has the link can delete it** as well, because Wormhole allows that. `wh --delete '<link>'`
+also works for links that weren't sent from your computer. Changing them doesn't.
+
+For this, `wh` keeps a small file for each link in `~/.local/state/wh/links` (on Windows in
+`%LOCALAPPDATA%\wh\links`), which only you can read. It has the room, the name and size of what
+you sent, when it expires, and the token that Wormhole gives the sender. It doesn't have the key or
+the password, so it can't be used to open the files, and `--list` can't show the full link again.
+Files for expired links are removed the next time you run `wh`.
+
 ## Receive
 
 Go to the folder you want the files in, run `wh`, and paste the link:

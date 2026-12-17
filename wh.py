@@ -9,6 +9,9 @@ receive:  wh            (then paste the link)
           wh '<link>' [-d FOLDER] [--raw] [-v]
           wh <code>       (the end of the link, as shown when sending)
           wh --info '<link>'  (only shows what is behind it)
+after:    wh --list
+          wh --delete '<link>'...
+          wh --change '<link>' [-e 1h|2h|6h|12h|24h] [-l 1|5|10|20|50|100]
 needs:    python-cryptography (pacman -S python-cryptography, or pip install cryptography),
           gpg (only for password-protected files); on Linux also tar, wl-clipboard or xclip
 
@@ -107,6 +110,7 @@ PGP_MESSAGE = "-----BEGIN PGP MESSAGE-----"
 INDEX_MAGIC = "wh split file, version 1"
 
 LINK = re.compile(r"(?:https?://)?(?:www\.)?wormhole\.app/([\w-]+)/?(?:#([\w-]*)=*)?", re.ASCII)
+ROOM = re.compile(r"[\w-]+", re.ASCII)
 # the same without the address, as in "wh <room>.<key>"
 CODE = re.compile(r"([\w-]+)[.#]([\w-]{22})", re.ASCII)
 TAR_NAME = re.compile(r"\.(tar(\.\w+)?|tgz|tbz2?|txz|tzst)$", re.IGNORECASE)
@@ -1531,12 +1535,13 @@ def needs_split(size):
 
 
 def upload(path, name, lifetime=None, max_downloads=None, start=0, size=None, on_ready=None,
-           files=None, note=""):
+           files=None, note="", known=None):
     """Upload a file, or size bytes of it from start, and return the link.
     files is for sending several as they are instead: a list of (path, name with folders).
     on_ready gets the link as soon as it can be shared, before the upload itself, and a dict
     with when it expires and how many downloads it allows.
-    note is shown when receiving with wh. It isn't a file by itself, see main()."""
+    note is shown when receiving with wh. It isn't a file by itself, see main().
+    known is what to remember about the link, other than usual."""
     if files:
         sources = [(f, 0, os.path.getsize(f), secrets.token_bytes(16)) for f, _ in files]
     else:
@@ -1569,7 +1574,13 @@ def upload(path, name, lifetime=None, max_downloads=None, start=0, size=None, on
                 "salt": b64(room_salt)}
     room = request(f"{API}/room", "POST", room_req, retries=3)  # if offline, say so soon
     rid = room["id"]
-    auth = {"Authorization": "Bearer sync-v1 " + b64(base64.b64decode(room["writerToken"]))}
+    expires = (room.get("expiresAtTimestampMs") or 0) / 1000
+    created = expires - room["lifetime"] if expires and room.get("lifetime") else time.time()
+    entry = {"room": rid, "token": b64(base64.b64decode(room["writerToken"])), "name": name,
+             "size": size, "created": created, "expires": expires or created + EXPIRE["24h"],
+             "done": False, "group": None, "part": 0, **(known or {})}
+    remember(entry)  # now, so it can also be deleted if wh doesn't get to do that
+    auth = writer(entry)
 
     link = room_link(rid, master)
     stop = threading.Event()
@@ -1580,6 +1591,9 @@ def upload(path, name, lifetime=None, max_downloads=None, start=0, size=None, on
         for key, value in (("lifetime", lifetime), ("maxDownloads", max_downloads)):
             if value:
                 request(f"{API}/room/{rid}/expiration", "PATCH", {key: value}, headers=auth)
+        if lifetime:
+            entry["expires"] = created + lifetime
+            remember(entry)
         request(f"{API}/room/{rid}", "PATCH", {
             "infoHash": info_hash,
             "encryptedTorrentFile": b64(encrypt_meta(master, room_salt, torrent)),
@@ -1588,9 +1602,7 @@ def upload(path, name, lifetime=None, max_downloads=None, start=0, size=None, on
         }, headers={**auth, "Accept": "application/json",
                     "Origin": SITE, "Referer": SITE + "/"})
         if on_ready:
-            expires = (time.time() + lifetime if lifetime
-                       else (room.get("expiresAtTimestampMs") or 0) / 1000)
-            on_ready(link, {"expires": expires,
+            on_ready(link, {"expires": entry["expires"],
                             "downloads": max_downloads or room.get("maxDownloads")})
 
         tokens = []
@@ -1638,17 +1650,215 @@ def upload(path, name, lifetime=None, max_downloads=None, start=0, size=None, on
 
         request(f"{API}/room/{rid}/b2/finish-upload", "POST", {"success": True}, headers=auth,
                 retries=7)
+        entry["done"] = True
+        remember(entry)
     except BaseException:
         # or anyone who already has the link would wait for the rest until it expires
         warn("upload stopped, removing the link…")
         try:
             request(f"{API}/room/{rid}", "DELETE", headers=auth, retries=2)
+            forget(rid)
         except RequestFailed as e:
             warn(e)
         raise
     finally:
         stop.set()
     return link
+
+
+# ---------- links sent from here ----------
+
+# One small file for each link, until it expires, so that it can be listed, changed and deleted.
+# They don't have the key: with them links can be managed, but files can't be opened.
+
+def links_folder():
+    base = os.environ.get("LOCALAPPDATA") if WINDOWS else os.environ.get("XDG_STATE_HOME")
+    return os.path.join(base or os.path.expanduser("~/.local/state"), "wh", "links")
+
+
+def link_file(rid):
+    if not ROOM.fullmatch(rid):
+        raise ValueError("unexpected room id")  # it becomes a file name
+    return os.path.join(links_folder(), f"{rid}.json")
+
+
+warn_once = functools.cache(warn)
+
+
+def remember(entry):
+    """Write down a link, or what has changed about it."""
+    try:
+        path = link_file(entry["room"])
+        os.makedirs(links_folder(), exist_ok=True)
+        os.chmod(links_folder(), 0o700)
+        fd, new = tempfile.mkstemp(dir=links_folder())  # only for this user to read
+        with open(fd, "w", encoding="utf-8") as f:
+            json.dump(entry, f, indent=2)
+        os.replace(new, path)
+    except (OSError, ValueError) as e:
+        warn_once(f"this can't be listed or changed later: {e.strerror or e}"
+                  if isinstance(e, OSError) else f"this can't be listed or changed later: {e}")
+
+
+def forget(rid):
+    with contextlib.suppress(OSError, ValueError):
+        os.remove(link_file(rid))
+
+
+def sent_links():
+    """What is known about the links sent from here, oldest first. Expired ones are removed."""
+    entries = []
+    for path in glob.glob(os.path.join(glob.escape(links_folder()), "*.json")):
+        try:
+            with open(path, encoding="utf-8") as f:
+                entry = json.load(f)
+            if entry["expires"] < time.time():
+                os.remove(path)
+            else:
+                entries.append({key: entry[key] for key in (
+                    "room", "token", "name", "size", "created", "expires", "done", "group", "part")})
+        except (OSError, ValueError, KeyError, TypeError):
+            pass  # another wh just removed it, or it isn't ours
+    return sorted(entries, key=lambda entry: entry["created"])
+
+
+def same_upload(entry, entries):
+    """All links of the upload that entry is from, with the one that was shared first."""
+    if not entry["group"]:
+        return [entry]
+    return sorted((e for e in entries if e["group"] == entry["group"]), key=lambda e: e["part"])
+
+
+def writer(entry):
+    return {"Authorization": "Bearer sync-v1 " + entry["token"]}
+
+
+def shown_name(entry):
+    return safe_part(os.fsencode(entry["name"]))
+
+
+def list_links():
+    entries, seen, rows = sent_links(), set(), []
+    for entry in entries:
+        if entry["group"] in seen:
+            continue
+        if entry["group"]:
+            seen.add(entry["group"])
+        group = same_upload(entry, entries)
+        first = group[0]  # for a split upload that broke off this is one of the parts
+        expires = min(e["expires"] for e in group)
+        rows.append((first["room"], shown_name(first), human(first["size"]),
+                     f"expires {expiry(expires)}"
+                     + ("" if first["done"] and not first["part"] else ", not fully uploaded")))
+    if not rows:
+        log("no links sent from here that still work")
+    widths = [max(map(cells, column)) for column in zip(*rows)]
+    for row in rows:
+        print("  ".join(text + " " * (width - cells(text))
+                        for text, width in zip(row, widths)).rstrip())
+
+
+def find_link(text, entries):
+    """(room id, key or None, what is known about it or None) for a link, code or room id."""
+    text = text.strip().strip("<>\"'")
+    if not ROOM.fullmatch(text):
+        link = parse_link(text)
+        if not link:
+            sys.exit(f"wh: that isn't a wormhole.app link, code or room: {text}")
+    else:
+        link = text, None
+    return *link, next((e for e in entries if e["room"] == link[0]), None)
+
+
+def delete_room(rid, auth):
+    """Delete a room, if that hasn't happened yet."""
+    try:
+        request(f"{API}/room/{rid}", "DELETE", headers=auth)
+    except RequestFailed as e:
+        if e.status not in (404, 410):
+            raise
+
+
+def delete_unknown(rid, master):
+    """Delete a link that was sent from somewhere else, or so long ago that it isn't known any
+    more. The link is enough for that."""
+    auth, torrent, _ = open_room(rid, master, wait=False)
+    files = torrent_files(torrent[b"info"])
+    if is_index(files):
+        # the parts are only listed in there
+        with tempfile.TemporaryDirectory(prefix="wh-") as tmp:
+            try:
+                download(rid, master, tmp, raw=True)
+                parts = parse_index(os.path.join(tmp, os.listdir(tmp)[0]))[1]
+                for _, (part, key) in parts:
+                    salt = base64.b64decode(request(f"{API}/room/{part}/salt")["salt"])
+                    delete_room(part, reader(key, salt))
+            except (RequestFailed, InvalidTag, OSError, ValueError, TypeError, KeyError) as e:
+                detail(e)
+                warn("not all parts could be deleted, the others stay until they expire")
+    delete_room(rid, auth)
+    return files[-1][0][-1].removesuffix(".parts.txt") if len(files) < 3 \
+        else plural(len(files), "file")
+
+
+def delete_links(texts):
+    """Delete links. All of them are tried, even if one doesn't work."""
+    entries, failed = sent_links(), False
+    for rid, master, entry in [find_link(text, entries) for text in texts]:
+        try:
+            if entry:
+                for e in same_upload(entry, entries):
+                    delete_room(e["room"], writer(e))
+                    forget(e["room"])
+                done(f"deleted {shown_name(entry)}")
+            elif master:
+                done(f"deleted {delete_unknown(rid, master)}")
+            else:
+                warn(f"{rid} wasn't sent from here, or has expired. If it still works, give the "
+                     "whole link")
+                failed = True
+        except (RequestFailed, InvalidTag, KeyError, TypeError, ValueError) as e:
+            warn(f"{rid} not deleted: {str(e).removeprefix('wh: ')}")
+            failed = True
+    if failed:
+        sys.exit(1)
+
+
+def change_link(text, lifetime=None, max_downloads=None):
+    """Change when a link sent from here expires, and how many downloads it allows."""
+    entries = sent_links()
+    rid, _, entry = find_link(text, entries)
+    if not entry:
+        sys.exit(f"wh: {rid} wasn't sent from here, or has expired. Only the computer that sent a "
+                 "link can change it")
+    group = same_upload(entry, entries)
+    errors = {404: USED_UP, 410: USED_UP}
+    used = max(room["maxDownloads"] - room["remainingDownloads"] for room in (
+        request(f"{API}/room/{e['room']}", headers=writer(e), errors=errors) for e in group))
+    # both count from the beginning, and once a link has ended it can't be brought back
+    over = [f"it was sent more than {plural(lifetime // 3600, 'hour')} ago"] if lifetime \
+        and min(e["created"] for e in group) + lifetime <= time.time() else []
+    if max_downloads and used >= max_downloads:
+        over.append(f"it has been downloaded {plural(used, 'time')} already")
+    if over:
+        warn(f"this ends the link now, because {' and '.join(over)}")
+        if not sys.stdin.isatty():
+            sys.exit("wh: nothing changed. To end it, use --delete")
+        if ask("end it? [y/N] ").lower() not in ("y", "yes"):
+            sys.exit("wh: nothing changed")
+        return delete_links([rid])
+    for e in group:
+        for key, value in (("lifetime", lifetime), ("maxDownloads", max_downloads)):
+            if value:
+                request(f"{API}/room/{e['room']}/expiration", "PATCH", {key: value},
+                        headers=writer(e), errors=errors)
+        if lifetime:
+            e["expires"] = e["created"] + lifetime
+            remember(e)
+    news = [f"expires {expiry(min(e['expires'] for e in group))}"] if lifetime else []
+    if max_downloads:
+        news.append(f"{plural(max_downloads - used, 'download')} left")
+    done(f"{shown_name(group[0])}: {', '.join(news)}")
 
 
 # ---------- splitting ----------
@@ -1776,6 +1986,7 @@ def upload_split(path, name, lifetime=None, max_downloads=None, on_ready=None, n
     lifetime = lifetime or EXPIRE["24h"]  # the longest there is
     expires = time.time() + lifetime      # when the first part goes
     parts = []
+    known = {"name": name, "size": size, "group": secrets.token_hex(8)}
     for i in range(count):
         start = i * PART
         n = min(PART, size - start)
@@ -1783,10 +1994,14 @@ def upload_split(path, name, lifetime=None, max_downloads=None, on_ready=None, n
             if time.time() > expires:
                 sys.exit("wh: the first part expired before the last was uploaded")
             try:
-                link = upload(path, f"{name}.part{i + 1:03d}", lifetime, max_downloads, start, n)
+                link = upload(path, f"{name}.part{i + 1:03d}", lifetime, max_downloads, start, n,
+                              known={**known, "part": i + 1})
                 break
             except RequestFailed as e:
                 if attempt == 2:
+                    if parts:
+                        warn(f"{plural(len(parts), 'part')} sent already. To delete them instead of "
+                             f"letting them expire: wh --delete {parse_link(parts[0][1])[0]}")
                     raise
                 warn(e)
                 step(f"trying part {i + 1} again…")
@@ -1800,7 +2015,7 @@ def upload_split(path, name, lifetime=None, max_downloads=None, on_ready=None, n
         index = os.path.join(tmp, "index")
         with open(index, "w", encoding="utf-8") as f:
             f.write(make_index(name, size, parts, until, note))
-        link = upload(index, f"{name}.parts.txt", lifetime, max_downloads, note=note)
+        link = upload(index, f"{name}.parts.txt", lifetime, max_downloads, note=note, known=known)
     if on_ready:
         on_ready(link, {"expires": expires, "downloads": max_downloads, "parts": count})
     return link
@@ -1944,6 +2159,10 @@ def note_rows(note):
 USED_UP = "that link has expired or reached its download limit"
 
 
+def reader(master, salt):
+    return {"Authorization": "Bearer sync-v1 " + b64(hkdf(master, salt, b"authentication", 16))}
+
+
 def open_room(rid, master, wait=True):
     """Wait until the upload is complete, then return (auth headers, torrent, room). Without
     wait, only until it is known what will be uploaded."""
@@ -1951,7 +2170,7 @@ def open_room(rid, master, wait=True):
               404: "no such link, check that you copied all of it", 410: USED_UP}
     salt = base64.b64decode(request(f"{API}/room/{rid}/salt", retries=3,
                                     errors=errors)["salt"])
-    auth = {"Authorization": "Bearer sync-v1 " + b64(hkdf(master, salt, b"authentication", 16))}
+    auth = reader(master, salt)
     waiting = False
     with contextlib.ExitStack() as animation:
         while True:
@@ -2723,6 +2942,13 @@ def main():
     copying.add_argument("-u", "--copy-url", action="store_true",
                          help="copy the link as soon as it is there")
     ap.add_argument("--qr", action="store_true", help="show the link as a QR code")
+    ap.add_argument("--list", action="store_true",
+                    help="list the links sent from this computer that haven't expired")
+    ap.add_argument("--delete", metavar="LINK", nargs="+", default=[],
+                    help="delete links, given as a link, a code, or a room from --list")
+    ap.add_argument("--change", metavar="LINK",
+                    help="change the lifetime (-e) or the download limit (-l) of a link sent from "
+                         "this computer")
     ap.add_argument("--no-animation", action="store_true", help="only show the progress bar")
     ap.add_argument("-d", "--dir", metavar="FOLDER",
                     help="when receiving, the folder to save into (default: the current one); "
@@ -2741,6 +2967,22 @@ def main():
     global VERBOSE, ANIMATE, EXCLUDE, GITIGNORE
     VERBOSE, EXCLUDE, GITIGNORE = a.verbose, a.exclude, a.gitignore
     ANIMATE = ANIMATE and not a.no_animation
+    sent_links()  # removes the expired ones
+
+    for option, also in (("list", ()), ("delete", ()), ("change", ("expire", "limit"))):
+        if not getattr(a, option):
+            continue
+        if any(value not in (None, False, []) for key, value in vars(a).items()
+               if key not in (option, "verbose", "no_animation", *also)):
+            ap.error(f"--{option} " + ("only goes with -e and -l" if also else
+                                       "doesn't go with files or other options"))
+        if a.list:
+            return list_links()
+        if a.delete:
+            return delete_links(a.delete)
+        if not a.expire and not a.limit:
+            ap.error("--change needs a new lifetime (-e), download limit (-l) or both")
+        return change_link(a.change, EXPIRE.get(a.expire), a.limit)
 
     link = None
     if len(a.paths) == 1:
