@@ -8,6 +8,7 @@ send:     wh <folder-or-file>... [-n NAME] [-z] [-a] [-p] [-e 1h|2h|6h|12h|24h]
 receive:  wh            (then paste the link)
           wh '<link>' [-d FOLDER] [--raw] [-v]
           wh <code>       (the end of the link, as shown when sending)
+          wh '<link>' -o - | <command>
           wh --info '<link>'  (only shows what is behind it)
 after:    wh --list
           wh --delete '<link>'...
@@ -20,13 +21,14 @@ the command for the recipient to the clipboard, and -u the link. -z makes a zip 
 tar, and -a sends the files as they are, without packing them into anything. With -p the tar or zip is also encrypted with a password
 (gpg, AES-256), so the link alone is not enough to open it.
 
-With - whatever is piped in is sent as one file, called NAME. -p encrypts that as well.
+With - whatever is piped in is sent as one file, called NAME. -p encrypts that as well. With -o -
+a file that is received goes to stdout instead, without being unpacked.
 
 The link works as soon as the upload starts: whoever opens it waits until it is complete.
 
 Receiving saves into the current folder, or the one given with -d. Tars and zips are unpacked
 and gpg files decrypted, asking for the password, whether or not they were made with this
-script. Nothing is overwritten.
+script. Nothing is overwritten. If it breaks off, the same command continues from there.
 
 Wormhole stores at most 5.5 GB per link. Anything bigger is split, after asking, into
 several uploads plus a small index that lists them; the link to the index is the one to
@@ -46,6 +48,7 @@ import codecs
 import collections
 import colorsys
 import contextlib
+import errno
 import fnmatch
 import functools
 import getpass
@@ -1319,13 +1322,22 @@ def ece_stream(path: str, master: bytes, salt: bytes, start=0, size=None):
             sys.exit("wh: file changed during upload, aborting")
 
 
-def ece_decrypt(read, enc_len: int, master: bytes, out):
-    """Decrypt one file of enc_len bytes from read(n) into the file object out."""
-    header = read(HEADER_LEN)
+def plain_size(enc: int) -> int:
+    """The opposite of encrypted_size()."""
+    return enc - HEADER_LEN - (TAG + 1) * math.ceil((enc - HEADER_LEN) / RS)
+
+
+def ece_salt(header):
     if header[16:] != struct.pack(">IB", RS, 0):
         raise ValueError("unexpected encryption header")
-    aes, nonce = ece_keys(master, header[:16])
-    left, seq = enc_len - HEADER_LEN, 0
+    return header[:16]
+
+
+def ece_decrypt(read, enc_len: int, master: bytes, salt: bytes, out, seq=0):
+    """Decrypt one file of enc_len bytes, with its header, from read(n) into the file object
+    out. The header has been read already, and so have the first seq records."""
+    aes, nonce = ece_keys(master, salt)
+    left = enc_len - HEADER_LEN - seq * RS
     while left:
         n = min(RS, left)
         left -= n
@@ -1788,8 +1800,10 @@ def delete_unknown(rid, master):
         # the parts are only listed in there
         with tempfile.TemporaryDirectory(prefix="wh-") as tmp:
             try:
-                download(rid, master, tmp, raw=True)
-                parts = parse_index(os.path.join(tmp, os.listdir(tmp)[0]))[1]
+                path = os.path.join(tmp, "index")
+                with open(path, "wb") as f:
+                    Download(rid, master).run(lambda _: contextlib.nullcontext((f, 0)))
+                parts = parse_index(path)[1]
                 for _, (part, key) in parts:
                     salt = base64.b64decode(request(f"{API}/room/{part}/salt")["salt"])
                     delete_room(part, reader(key, salt))
@@ -2186,8 +2200,13 @@ def open_room(rid, master, wait=True):
                 errors[404] = errors[410] = "the sender stopped the upload, or the link expired"
                 animation.enter_context(Bar("waiting", passing=True, calm=True))
             time.sleep(5)
-    meta = decrypt_meta(master, salt, base64.b64decode(room["encryptedTorrentFile"]))
-    return auth, bdecode(meta), room
+    room["salt"] = b64(salt)
+    return auth, open_torrent(master, room), room
+
+
+def open_torrent(master, room):
+    return bdecode(decrypt_meta(master, base64.b64decode(room["salt"]),
+                                base64.b64decode(room["encryptedTorrentFile"])))
 
 
 def torrent_files(info):
@@ -2241,81 +2260,316 @@ def show_info(rid, master):
     box("Behind this link", rows, room_link(rid, master))
 
 
-def download(rid, master, folder, into=None, raw=False, passwords=None):
-    """Download and decrypt everything in the room into folder. Returns the sender's Note. Its
-    file is only kept if raw or still locked. A password asked for it is added to passwords.
-    Given the open file into, write the room's only file there instead."""
-    auth, torrent, room = open_room(rid, master)
-    info = torrent[b"info"]
-    note, files = torrent_note(torrent), torrent_files(info)
-    if into and len(files) != 1:
-        raise ValueError("expected a single file")
-    total, plen, hashes = sum(n for _, n in files), info[b"piece length"], info[b"pieces"]
-    count = math.ceil(total / plen)
-    if len(hashes) != count * 20:
-        raise ValueError("piece list doesn't match the file sizes")
-    # check this first: the next request uses up one of the link's downloads
-    if total > shutil.disk_usage(folder).free:
-        sys.exit(f"wh: not enough disk space here for {human(total)}")
-    if not into and not raw:
-        # now, because the note may matter before downloading, and it is needed later anyway
-        note.ask(files[-1][0][-1].removesuffix(".parts.txt"), passwords)
-    if into:
-        detail(f"receiving {files[0][0][-1]}")
-    elif is_index(files):
-        step("getting the list of parts…")
-    else:
-        rows = room_rows(files, note, room)
-        left = room.get("remainingDownloads")
-        if isinstance(left, int):
-            rows.append(("Downloads", f"{max(left - 1, 0)} left after this one"))
-        box("Receiving", rows, room_link(rid, master))
-    detail(f"{plural(count, 'piece')} of up to {human(plen)}")
-    b2 = request(f"{API}/room/{rid}/b2/auth-download", "POST", headers=auth,
-                 errors={410: USED_UP})
+def lock_file(path):
+    """The open file if nobody else has it locked, else None. Closing it ends the lock."""
+    f = open(path, "ab")
+    try:
+        if WINDOWS:
+            import msvcrt
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
 
-    marks = piece_marks([(file_mark(parts[-1], bool(passwords)), n) for parts, n in files], plen)
 
-    def get(i):
-        piece = bar.piece(marks[i], min(plen, total - i * plen))
-        for _ in range(3):
-            data = request(f"{b2['downloadUrl']}/file/{BUCKET}/{rid}/{i}", raw=True, retries=7,
-                           progress=piece, headers={"Authorization": b2["authorizationToken"]})
-            if hashlib.sha1(data).digest() == hashes[i * 20:i * 20 + 20]:
+class Partial:
+    """The folder where a download is kept until everything has arrived, next to where the files
+    will go. If it breaks off, this has what is needed to continue:
+      room.json          which download this is, and when it expires
+      <room>.json        what is in a room, and the permission to download it
+      <room>.salts       the salts of the files from it so far, 16 bytes each
+      0, 1, 2...         the files so far, decrypted
+      index.txt, joined  the list of parts of a split file, and the file itself so far
+      got                everything that was sent, once it has all arrived"""
+    ENDING = ".wh-partial"
+    KEEP = 10e6  # less than this isn't worth keeping
+
+    def __init__(self, here, rid):
+        """Find what an earlier try left for this room. Others are removed once the link has
+        expired, as nobody can continue them."""
+        self.here, self.rid, self.path, self.lock = here, rid, None, None
+        for name in os.listdir(here):
+            path = os.path.join(here, name)
+            try:
+                if not name.endswith(self.ENDING) or os.path.islink(path):
+                    continue
+                with open(os.path.join(path, "room.json"), encoding="utf-8") as f:
+                    about = json.load(f)
+                old, ours = about["expires"] < time.time(), about["room"] == rid and not self.path
+                lock = lock_file(os.path.join(path, "lock")) if old or ours else None
+            except (OSError, ValueError, KeyError, TypeError):
+                continue  # not made by wh
+            if lock and ours:
+                self.path, self.lock = path, lock
+            elif lock:
+                detail(f"removing {name}, its link has expired")
+                lock.close()
+                shutil.rmtree(path, ignore_errors=True)
+
+    def create(self, name, expires):
+        if self.path:
+            return
+        name = name.encode(errors="replace")[:200].decode(errors="ignore")  # 255 is the most
+        self.path, n = os.path.join(self.here, name + self.ENDING), 1
+        while os.path.lexists(self.path):
+            self.path, n = os.path.join(self.here, f"{name} ({n}){self.ENDING}"), n + 1
+        os.mkdir(self.path, 0o700)
+        self.lock = lock_file(self.file("lock"))
+        self.write("room.json", {"room": self.rid, "expires": expires})
+
+    def file(self, *name):
+        return os.path.join(self.path, *name)
+
+    def write(self, name, data):
+        with open(self.file(name + ".new"), "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(self.file(name + ".new"), self.file(name))
+
+    def read(self, name):
+        try:
+            with open(self.file(name), encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError, TypeError):  # TypeError: there is no folder yet
+            return None
+
+    def size(self):
+        return sum(os.lstat(os.path.join(folder, f)).st_size
+                   for folder, _, files in os.walk(self.path) for f in files)
+
+    def remove(self):
+        if self.path:
+            if self.lock:
+                self.lock.close()
+            shutil.rmtree(self.path, ignore_errors=True)
+            self.path = None
+
+    def leave(self, ask_first):
+        """After a download that didn't finish: keep this or remove it."""
+        if not self.path:
+            return
+        size = self.size()
+        keep = size >= self.KEEP
+        if keep and ask_first and sys.stdin and sys.stdin.isatty():
+            try:
+                keep = Screen.prompt(f"keep the {human(size)} so far, to continue later? [y/N] "
+                                     ).strip().lower() in ("y", "yes")
+            except EOFError:
+                pass  # the terminal was closed
+            except KeyboardInterrupt:
+                keep = False
+        if not keep:
+            return self.remove()
+        if self.lock:
+            self.lock.close()
+        name = safe_part(os.fsencode(os.path.basename(self.path)))
+        warn(f"kept {human(size)} in {name}\n  To continue, run the same command again. To give up, "
+             "delete that folder.")
+
+
+class Download:
+    """Getting the files in a room. With store, a Partial, what has arrived is remembered."""
+
+    def __init__(self, rid, master, store=None):
+        self.rid, self.master, self.store = rid, master, store
+        self.auth = self.permission = None
+        self.renewing, self.renewed = threading.Lock(), False
+        self.room = store and store.read(f"{rid}.json")
+        if self.room:
+            torrent, self.permission = open_torrent(master, self.room), self.room["permission"]
+        else:
+            self.auth, torrent, self.room = open_room(rid, master)
+        info = torrent[b"info"]
+        self.name, self.note, self.files = info[b"name"], torrent_note(torrent), torrent_files(info)
+        self.total = sum(n for _, n in self.files)
+        self.plen, self.hashes = info[b"piece length"], info[b"pieces"]
+        self.count = math.ceil(self.total / self.plen)
+        if len(self.hashes) != self.count * 20:
+            raise ValueError("piece list doesn't match the file sizes")
+        self.have = 0  # how many bytes of the encrypted files are here and right
+        self.salts = []
+
+    def expires(self):
+        return (self.room.get("expiresAtTimestampMs") or 0) / 1000 or time.time() + EXPIRE["24h"]
+
+    def matches(self, i, data):
+        return hashlib.sha1(data).digest() == self.hashes[i * 20:i * 20 + 20]
+
+    def again(self, target):
+        """Encrypt what is here again, which gives the same bytes as before."""
+        for i, (salt, (_, n)) in enumerate(zip(self.salts, self.files)):
+            aes, nonce = ece_keys(self.master, salt)
+            yield salt + struct.pack(">IB", RS, 0)
+            left = plain_size(n)
+            with target(i) as (f, start):
+                f.seek(start)
+                for seq in range(math.ceil(left / REC_DATA)):
+                    data = f.read(min(REC_DATA, left))
+                    if len(data) < min(REC_DATA, left):
+                        return
+                    left -= len(data)
+                    yield aes.encrypt(nonce(seq), data + (b"\x01" if left else b"\x02"), None)
+
+    def check(self, target):
+        """Find out how much an earlier try got. target(i) opens file i, and gives it with the
+        position where it starts."""
+        try:
+            with open(self.store.file(f"{self.rid}.salts"), "rb") as f:
+                salts = f.read()
+        except FileNotFoundError:
+            return
+        self.salts = [salts[i:i + 16] for i in range(0, len(salts) - 15, 16)]
+        with Bar("checking what is here", passing=True) as bar:
+            for i, data in enumerate(pieces(self.again(target), self.plen)):
+                if len(data) < min(self.plen, self.total - self.have) or not self.matches(i, data):
+                    break
+                self.have += len(data)
+                bar.add(len(data))
+
+    def check_space(self, folder):
+        # before authorize(), which uses up one of the link's downloads
+        if self.total - self.have > shutil.disk_usage(folder).free:
+            sys.exit(f"wh: not enough disk space here for {human(self.total - self.have)}")
+
+    def authorize(self):
+        if not self.auth:
+            self.auth = open_room(self.rid, self.master)[0]
+        self.permission = request(f"{API}/room/{self.rid}/b2/auth-download", "POST",
+                                  headers=self.auth, errors={410: USED_UP})
+        if self.store:
+            self.store.write(f"{self.rid}.json", {"permission": self.permission, **{
+                key: self.room.get(key)
+                for key in ("salt", "encryptedTorrentFile", "expiresAtTimestampMs")}})
+
+    def get(self, i, piece):
+        for _ in range(4):
+            permission = self.permission
+            try:
+                data = request(f"{permission['downloadUrl']}/file/{BUCKET}/{self.rid}/{i}", raw=True,
+                               retries=7, progress=piece,
+                               headers={"Authorization": permission["authorizationToken"]})
+            except RequestFailed as e:
+                if e.status not in (401, 403, 404):
+                    raise
+                with self.renewing:  # the permission doesn't last forever
+                    if self.permission is permission:
+                        if self.renewed:
+                            raise
+                        self.renewed = True
+                        self.authorize()
+                continue
+            if self.matches(i, data):
                 return data
             detail(f"piece {i} is damaged")
         raise ValueError(f"piece {i} is damaged")
 
-    buf, batch, following = bytearray(), [], 0
-
-    def read(n):
-        nonlocal following
-        while len(buf) < n:
-            while following < count and len(batch) < PARALLEL * 2:  # keep memory bounded
-                batch.append(pool.submit(get, following))
-                following += 1
-            if not batch:
-                raise ValueError("file is cut short")
-            data = result(batch.pop(0))
-            bar.add(len(data))
-            buf.extend(data)
-        out = bytes(buf[:n])
-        del buf[:n]
-        return out
-
-    with Bar("downloading", total, files=True) as bar, workers() as pool:
-        if into:
-            ece_decrypt(read, total, master, into)
+    def run(self, target, unlocked=False):
+        """Download everything from self.have on. target is as for check()."""
+        if self.have >= self.total:
             return
-        for parts, n in files:
-            within = os.path.join(folder, *parts[:-1])
+        # go on at the last record that begins in what is here
+        at = number = 0
+        while self.have >= at + self.files[number][1]:
+            at += self.files[number][1]
+            number += 1
+        seq = max(self.have - at - HEADER_LEN, 0) // RS
+        begin = at + HEADER_LEN + seq * RS if seq else at
+        following = begin // self.plen
+        if not self.permission:
+            self.authorize()
+            self.renewed = True  # only one from an earlier try can be too old
+        detail(f"{plural(self.count - following, 'piece')} of up to {human(self.plen)}")
+        marks = piece_marks([(file_mark(parts[-1], unlocked), n) for parts, n in self.files],
+                            self.plen)
+        buf, batch = bytearray(), []
+
+        def read(n):
+            nonlocal following
+            while len(buf) < n:
+                while following < self.count and len(batch) < PARALLEL * 2:  # keep memory bounded
+                    piece = bar.piece(marks[following],
+                                      min(self.plen, self.total - following * self.plen))
+                    batch.append(pool.submit(self.get, following, piece))
+                    following += 1
+                if not batch:
+                    raise ValueError("file is cut short")
+                data = result(batch.pop(0))
+                bar.add(len(data))
+                buf.extend(data)
+            out = bytes(buf[:n])
+            del buf[:n]
+            return out
+
+        with Bar("downloading", self.total - following * self.plen, files=True) as bar, \
+                workers() as pool, \
+                open(self.store.file(f"{self.rid}.salts"), "ab", buffering=0) if self.store \
+                else contextlib.nullcontext() as salts:
+            read(begin - following * self.plen)
+            if salts:
+                salts.truncate((number + bool(seq)) * 16)
+            for i in range(number, len(self.files)):
+                salt = self.salts[i] if seq else ece_salt(read(HEADER_LEN))
+                if salts and not seq:
+                    salts.write(salt)
+                with target(i) as (f, start):
+                    if self.store:
+                        f.seek(start + seq * REC_DATA)
+                        f.truncate()  # drop what is left of a record
+                    ece_decrypt(read, self.files[i][1], self.master, salt, f, seq)
+                seq = 0
+
+
+def download(rid, master, store, raw=False, passwords=None):
+    """Download and decrypt everything in the room into the folder "got" in store. Returns the
+    sender's Note. Its file is only kept if raw or still locked. A password asked for it is added
+    to passwords."""
+    d = Download(rid, master, store)
+    files, note = d.files, d.note
+    shown = files[1:] if note.sent and len(files) > 1 else files
+    tops = {parts[0] for parts, _ in shown}
+    name = tops.pop() if len(tops) == 1 else "wormhole"
+    store.create(name.removesuffix(".parts.txt") if is_index(files) else name, d.expires())
+    got = store.file("got")
+
+    @contextlib.contextmanager
+    def target(i):
+        path = store.file(str(i))
+        with open(path, "r+b" if os.path.exists(path) else "w+b") as f:
+            yield f, 0
+
+    complete = os.path.isdir(got)
+    if not complete:
+        d.check(target)
+        d.check_space(store.path)
+    if not raw:
+        # now, because the note may matter before downloading, and it is needed later anyway
+        note.ask(files[-1][0][-1].removesuffix(".parts.txt"), passwords)
+    if is_index(files):
+        step("getting the list of parts…")
+    else:
+        rows = room_rows(files, note, d.room)
+        left = d.room.get("remainingDownloads")
+        if isinstance(left, int):
+            rows.append(("Downloads", f"{max(left - 1, 0)} left after this one"))
+        box("Receiving", rows, room_link(rid, master))
+    if complete or d.have:
+        step("everything has been downloaded already" if complete or d.have >= d.total else
+             f"continuing, {human(d.have)} of {human(d.total)} is already here")
+    if not complete:
+        d.run(target, bool(passwords))
+        ready = tempfile.mkdtemp(dir=store.path)
+        for i, (parts, _) in enumerate(files):
+            within = os.path.join(ready, *parts[:-1])
             os.makedirs(within, exist_ok=True)
             # several files can have the same name, or get it by leaving out odd characters
-            with open(os.path.join(within, free_name(parts[-1], within)), "xb") as out:
-                ece_decrypt(read, n, master, out)
+            os.rename(store.file(str(i)), os.path.join(within, free_name(parts[-1], within)))
+        os.rename(ready, got)
     if note.sent and len(files) > 1 and not raw:
-        path = os.path.join(folder, *files[0][0])
-        if os.path.getsize(path) < 6000:
+        path = os.path.join(got, *files[0][0])
+        if os.path.isfile(path) and os.path.getsize(path) < 6000:
             with open(path, "rb") as f:
                 same = f.read() == note_file(note.sent)
             if same and note.locked:
@@ -2532,44 +2786,65 @@ def place(path, folder):
     return name
 
 
-def join_parts(index, folder, link, note, passwords):
-    """Download the parts listed in index into one file in folder. Returns its path.
-    Parts that an earlier try finished are kept."""
+def join_parts(index, store, link, note, passwords):
+    """Download the parts listed in index into one file in store. Returns its path."""
     name, parts = index
-    joined = os.path.join(folder, "joined")
-    os.makedirs(joined, exist_ok=True)
-    path = os.path.join(joined, name)
+    os.makedirs(store.file("joined"), exist_ok=True)
+    path = store.file("joined", name)
     total = sum(n for n, _ in parts)
     with open(path, "r+b" if os.path.exists(path) else "w+b") as f:
         have = f.seek(0, os.SEEK_END)
-        if total - have > shutil.disk_usage(folder).free:
-            sys.exit(f"wh: not enough disk space here for {human(total)}")
-        box("Receiving", note.rows() + [("File", f"{name}  ({human(total)})"),
-                                        ("Parts", str(len(parts)))], link)
+        if total - have > shutil.disk_usage(store.path).free:
+            sys.exit(f"wh: not enough disk space here for {human(total - have)}")
+        box("Receiving", parts_rows(index, note), link)
         end = 0
         for i, (n, link) in enumerate(parts, 1):
             start, end = end, end + n
             if have >= end:
                 done(f"part {i} of {len(parts)}: already here")
                 continue
-            step(f"part {i} of {len(parts)} ({human(n)})")
-            f.seek(start)
-            f.truncate()  # drop what a broken-off try left of this part
-            download(*link, folder, into=f, passwords=passwords)
-            if f.tell() != end:
+            d = Download(*link, store)
+            only_file(d)
+
+            def target(_):
+                return contextlib.nullcontext((f, start))
+
+            d.check(target)
+            step(f"part {i} of {len(parts)} ({human(n)})"
+                 + (f", {human(d.have)} is already here" if d.have else ""))
+            d.run(target, bool(passwords))
+            if f.seek(0, os.SEEK_END) != end:
                 raise ValueError(f"part {i} has the wrong size")
             f.flush()
     return path
 
 
+def only_file(d):
+    if len(d.files) != 1:
+        raise ValueError("expected a single file")
+
+
+def parts_rows(index, note):
+    name, parts = index
+    return note.rows() + [("File", f"{name}  ({human(sum(n for n, _ in parts))})"),
+                          ("Parts", str(len(parts)))]
+
+
+@contextlib.contextmanager
+def download_errors():
+    try:
+        yield
+    except InvalidTag:
+        sys.exit("wh: couldn't decrypt the download, is the link complete?")
+    except (KeyError, TypeError, ValueError, IndexError) as e:
+        sys.exit(f"wh: the download is damaged or in an unknown format: {e}")
+
+
 def receive(rid, master, raw=False, into=None):
     """Receive into the folder into, or the current one."""
     here = os.path.realpath(into or ".")
-    # split files: the index and the parts so far stay here until everything has arrived
-    partial = os.path.join(here, f".wh-partial-{rid}")
-    saved_index = os.path.join(partial, "index.txt")
-
     passwords = []  # the right ones so far
+    store = None
 
     def finish(path, tmp, keep_as_is):
         for p in [path] if keep_as_is else unpack(path, tmp, passwords):
@@ -2580,48 +2855,112 @@ def receive(rid, master, raw=False, into=None):
                 print(f"saved {name}", flush=True)
 
     try:
-        # inside the destination, so finished files only need to be renamed
-        with tempfile.TemporaryDirectory(prefix=".wh-", dir=here) as tmp:
-            got = os.path.join(tmp, "got")
-            os.mkdir(got)
-            try:
-                index = parse_index(saved_index) if os.path.exists(saved_index) else None
-                note = Note("")
-                if not index:
-                    note = download(rid, master, got, raw=raw, passwords=passwords)
-                    names = os.listdir(got)
-                    only = os.path.join(got, names[0]) if len(names) == 1 else None
-                    if only and os.path.isfile(only):
-                        index = parse_index(only)
-                    if index:
-                        os.makedirs(partial, exist_ok=True)
-                        os.replace(only, saved_index)
+        store = Partial(here, rid)
+        with download_errors():
+            saved_index = store.path and store.file("index.txt")
+            index = parse_index(saved_index) if saved_index and os.path.exists(saved_index) \
+                else None
+            note = Note("")
+            if not index:
+                note = download(rid, master, store, raw, passwords)
+                got = store.file("got")
+                names = os.listdir(got)
+                only = os.path.join(got, names[0]) if len(names) == 1 else None
+                if only and os.path.isfile(only):
+                    index = parse_index(only)
                 if index:
-                    finish(join_parts(index, partial, room_link(rid, master), note, passwords),
-                           tmp, raw)
-                    shutil.rmtree(partial)
-                    return
-            except InvalidTag:
-                sys.exit("wh: couldn't decrypt the download, is the link complete?")
-            except (KeyError, TypeError, ValueError, IndexError) as e:
-                sys.exit(f"wh: the download is damaged or in an unknown format: {e}")
-            for name in sorted(os.listdir(got)):
-                path = os.path.join(got, name)
-                if path != note.path:
-                    finish(path, tmp, raw or os.path.isdir(path))
+                    os.replace(only, store.file("index.txt"))
+            if index:
+                joined = join_parts(index, store, room_link(rid, master), note, passwords)
+        # next to where the files will go, so finished ones only need to be renamed
+        with tempfile.TemporaryDirectory(dir=store.path) as tmp:
+            if index:
+                finish(joined, tmp, raw)
+            else:
+                for name in sorted(os.listdir(got)):
+                    path = os.path.join(got, name)
+                    if path != note.path:
+                        finish(path, tmp, raw or os.path.isdir(path))
             if note.path:  # the password was skipped at first
                 if any(map(note.unlock, passwords)):
                     box("Note", note.rows())
                 else:
                     finish(note.path, tmp, True)
+        store.remove()
     except OSError as e:
         sys.exit(f"wh: {e}")
     except KeyboardInterrupt:
-        sys.exit("\nwh: cancelled")
+        store and store.leave(ask_first=True)
+        store = None
+        sys.exit("wh: cancelled")
     finally:
-        if os.path.exists(partial):
-            warn("not finished. To continue, receive the same link into the same folder again. To "
-                f"give up,\ndelete {os.path.join(into or '', os.path.basename(partial))}")
+        if store:
+            store.leave(ask_first=False)
+
+
+def receive_to(out, rid, master, raw=False):
+    """Write the one file behind a link to out, a pipe. Nothing is unpacked, but gpg files are
+    decrypted unless raw."""
+    passwords = []
+    try:
+        with download_errors(), tempfile.TemporaryDirectory(prefix="wh-", dir=on_disk()) as tmp:
+            d = Download(rid, master)
+            note = d.note
+            # the note comes first, as a file for those who use a browser
+            first = 1 if note.sent and len(d.files) > 1 else 0
+            if len(d.files) - first != 1:
+                sys.exit(f"wh: there are {plural(len(d.files) - first, 'file')} behind this link, "
+                         "and -o - can only write one. Use -d to save them")
+            d.have = sum(n for _, n in d.files[:first])
+            name, index = d.files[first][0][-1], None
+            if not raw:
+                note.ask(name.removesuffix(".parts.txt"), passwords)
+            if is_index(d.files):
+                step("getting the list of parts…")
+                path = os.path.join(tmp, "index")
+                with open(path, "wb") as f:
+                    d.run(lambda _: contextlib.nullcontext((f, 0)))
+                index = parse_index(path)
+                if not index:
+                    with open(path, "rb") as f:  # it only has the same kind of name
+                        shutil.copyfileobj(f, out)
+                        return out.flush()
+                name = index[0]
+                downloads = [Download(*link) for _, link in index[1]]
+                for part in downloads:
+                    only_file(part)
+                box("Receiving", parts_rows(index, note), room_link(rid, master))
+            else:
+                downloads = [d]
+                box("Receiving", room_rows(d.files, note, d.room), room_link(rid, master))
+            locked = not raw and GPG_NAME.search(name)
+            path = os.path.join(tmp, safe_part(name.encode(errors="replace")))
+            if locked:
+                if sum(part.total for part in downloads) * 2 > shutil.disk_usage(tmp).free:
+                    sys.exit(f"wh: not enough disk space in {tmp} to decrypt this")
+            with open(path, "wb") if locked else contextlib.nullcontext(out) as f:
+                for i, part in enumerate(downloads, 1):
+                    if index:
+                        step(f"part {i} of {len(downloads)} ({human(index[1][i - 1][0])})")
+                    part.run(lambda _: contextlib.nullcontext((f, 0)), bool(passwords))
+            if locked:
+                kind = gpg_kind(path)
+                if kind:
+                    # checked as a whole before any of it is passed on
+                    target = os.path.join(tmp, "decrypted")
+                    if not decrypt(path, target, kind, passwords):
+                        sys.exit("wh: not decrypted, nothing written. Use --raw to get the "
+                                 "encrypted file")
+                    os.remove(path)
+                    path = target
+                with open(path, "rb") as f:
+                    shutil.copyfileobj(f, out, 1 << 20)
+            out.flush()
+    except OSError as e:
+        # on Windows a closed pipe is an invalid argument
+        if isinstance(e, BrokenPipeError) or WINDOWS and e.errno == errno.EINVAL:
+            sys.exit("")  # what reads it has had enough, like head
+        sys.exit(f"wh: {e}")
 
 
 # ---------- packing ----------
@@ -2632,6 +2971,12 @@ GPG_PASSWORD = ["--batch", "--no-symkey-cache", "--pinentry-mode", "loopback",
                 "--passphrase-fd", "0"]
 GPG_ENCRYPT = ["--cipher-algo", "AES256", "--s2k-digest-algo", "SHA512", "--s2k-count", "65011712",
                "--compress-algo", "none", "--symmetric"]
+
+
+def on_disk():
+    """Where to put temporary files, as tempfile wants it. /tmp is often kept in memory, which is
+    no place for a big tar."""
+    return "/var/tmp" if "TMPDIR" not in os.environ and os.access("/var/tmp", os.W_OK) else None
 
 
 def check_name(name):
@@ -2953,6 +3298,8 @@ def main():
     ap.add_argument("-d", "--dir", metavar="FOLDER",
                     help="when receiving, the folder to save into (default: the current one); "
                          "created if it doesn't exist")
+    ap.add_argument("-o", "--output", metavar="-",
+                    help="when receiving, write the file to stdout, for another command to read")
     ap.add_argument("--info", action="store_true",
                     help="show what is behind a link, without downloading it")
     ap.add_argument("--raw", action="store_true",
@@ -3004,11 +3351,20 @@ def main():
         a.dir = os.path.expanduser(a.dir)
         if not a.dir or os.path.lexists(a.dir) and not os.path.isdir(a.dir):
             ap.error(f"not a folder: {a.dir!r}")
+    if a.output is not None:
+        if a.output != "-":
+            ap.error("-o only takes -, to write to stdout. Use -d to choose a folder")
+        if a.paths and not link:
+            ap.error("-o only applies when receiving")
+        if a.dir is not None:
+            ap.error("-o - doesn't save anything, so -d doesn't go with it")
+        if not a.info and sys.stdout.isatty():
+            ap.error("-o - is for passing the file to another command, as in: wh CODE -o - | less")
     if a.info:
         if a.paths and not link:
             ap.error("--info needs a link")
-        if a.raw or a.dir is not None:
-            ap.error("--info doesn't save anything, so -d and --raw don't go with it")
+        if a.raw or a.dir is not None or a.output:
+            ap.error("--info doesn't save anything, so -d, -o and --raw don't go with it")
         ANIMATE = False  # nothing is transferred
     if not a.paths:
         Screen.start(outward=True)
@@ -3022,6 +3378,9 @@ def main():
     if link and a.info:
         Screen.start(outward=True)
         return show_info(*link)
+    if link and a.output:
+        Screen.start(outward=True)
+        return receive_to(sys.stdout.buffer, *link, raw=a.raw)
     if link:
         if a.dir:
             try:
@@ -3080,9 +3439,7 @@ def main():
         if note:
             sent_note = lock_note(note, password)
 
-    # /tmp is often kept in memory, which is no place for a big tar
-    on_disk = "/var/tmp" if "TMPDIR" not in os.environ and os.access("/var/tmp", os.W_OK) else None
-    with tempfile.TemporaryDirectory(prefix="wh-", dir=on_disk) as tmp:
+    with tempfile.TemporaryDirectory(prefix="wh-", dir=on_disk()) as tmp:
         files, split = None, False
         if piped:
             target = os.path.join(tmp, name)
@@ -3215,8 +3572,9 @@ if __name__ == "__main__":
         problem = e.code
     finally:
         Screen.close(failed=bool(problem))
-    if problem:
-        log(style(problem, RED))
+    if problem is not None:
+        if problem:
+            log(style(problem, RED))
         with contextlib.suppress(OSError):
             sys.stdout.flush()
         os._exit(1)  # sys.exit() would wait for requests that are still going on

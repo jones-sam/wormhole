@@ -217,6 +217,7 @@ To save somewhere else, use `-d`. The folder is created if it doesn't exist:
 ```sh
 wh -d ~/Downloads                   # then paste the link
 wh '<link>' -d ~/Downloads
+wh '<link>' -o - | psql shop        # pass it to a command instead, see below
 ```
 
 - Tars and zips are unpacked, and `gpg` files are decrypted after asking for the password. They don't
@@ -227,6 +228,35 @@ wh '<link>' -d ~/Downloads
 - `--raw` saves exactly what was sent, with no decrypting or unpacking.
 
 Each receive counts as one download towards the link's limit.
+
+### Continuing a download
+
+If a download breaks off, run the same command again in the same folder. `wh` checks what is
+already there and gets the rest. This also works for [split files](#files-over-55-gb).
+
+Until everything has arrived, the download is in a folder called `<name>.wh-partial`, next to where the
+files will go. If you press Ctrl-C, `wh` asks whether to keep it, and removes it if you just press Enter.
+If the connection drops, it is kept. Less than 10 MB is never kept. You can always delete the folder
+yourself, and once the link has expired, `wh` does that the next time you receive something there.
+
+Continuing normally doesn't count as another download. Only if Wormhole's storage doesn't accept the
+first permission any more, `wh` has to ask for a new one, which does. By then the link must still work.
+
+### Piping data out
+
+With `-o -`, the file goes to another command instead of to the disk:
+
+```sh
+wh '<link>' -o - | psql shop
+wh '<link>' -o - | tar -xz -C /srv            # tars and zips aren't unpacked
+wh '<link>' -o - > copy.sql
+```
+
+This only works if a single file was sent. A file encrypted with `-p` is decrypted first, for which
+it is kept in a temporary file; add `--raw` to get it as it was sent. `-p` also packs files into a
+tar, unless they were piped in, so that is what comes out then. Every part is checked before it
+is passed on, but if the download breaks off, the other command has already had the beginning. `wh`
+then fails, and in bash and zsh `set -o pipefail` makes the whole line fail. It can't be continued.
 
 ### Looking first
 
@@ -249,8 +279,7 @@ Wormhole stores at most 5.5 GB per link. For anything bigger, `wh` asks what to 
   to theirs, so you have to keep the page open until they have finished. `wh` can't receive
   these.
 
-If a split download breaks off, receive the same link into the same folder again: parts that had
-finished are kept. Each part has its own expiry and download limit, so avoid short `-e` times
+If a split download breaks off, you can [continue it](#continuing-a-download). Each part has its own expiry and download limit, so avoid short `-e` times
 and `-l 1`. Unpacking can temporarily take up to three times the size of the download.
 
 ## How it works
