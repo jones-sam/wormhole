@@ -92,6 +92,12 @@ pg_dump shop | wh - -n shop.sql     # the output of a command, see below
 | `--no-animation` | Show only the progress bar; also works when receiving, or set `WH_NO_ANIMATION` |
 | `-v`, `--verbose` | Show requests, commands, each file as it is packed or unpacked, and other details; also works when receiving |
 
+The animation shows how the transfer is going: it turns faster or slower when the speed is above
+or below average, stops if the connection stalls, and starts to glow near the end. Symbols show
+what kind of files they are: images, audio, video, code and so on. Before sending, they go
+into a box, with a lock if there is a password, which splits up and goes through the wormhole. When
+receiving it is the other way around.
+
 The link appears as soon as the upload starts. You can share it straight away: `wh` at the other
 end waits until the upload is complete. Keep the sending `wh` running until then. If it fails or you stop it, the link is removed. (For [split files](#files-over-55-gb) the
 link comes at the end.)

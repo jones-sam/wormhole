@@ -38,6 +38,7 @@ Receiving derives the reader token from the link, then does the same in reverse.
 import argparse
 import base64
 import codecs
+import collections
 import colorsys
 import contextlib
 import getpass
@@ -47,6 +48,7 @@ import hashlib
 import http.client
 import json
 import math
+import mimetypes
 import os
 import queue
 import re
@@ -87,6 +89,7 @@ TAG = 16                # GCM tag
 REC_DATA = RS - TAG - 1 # plaintext bytes per record (1 byte delimiter)
 HEADER_LEN = 16 + 4 + 1 # salt + rs + idlen
 PARALLEL = 4
+BLOCK = 65536  # bytes moved between reports of progress
 MAX_CLOUD = int(os.environ.get("WH_MAX_SIZE", 5.5e9))  # most the server stores per link
 PART = MAX_CLOUD * 10 // 11  # 5 GB, leaves room for the encryption overhead
 SITE_MAX = 10e9              # the website's own limit, above MAX_CLOUD it is peer-to-peer
@@ -248,16 +251,148 @@ def box(title, rows, link=None, color=CYAN, command=None):
     log()
 
 
+class Piece:
+    """Follows one piece of a transfer for the animation, as the progress of request()."""
+
+    def __init__(self, bar, size):
+        self.bar, self.size, self.moved, self.share = bar, max(size, 1), 0, 0
+
+    def __call__(self, n):
+        """n more bytes have moved, or with 0 a new attempt begins."""
+        # without OUTPUT, so a transfer isn't held up by a slow terminal. Threads may overwrite
+        # each other's count for the bar, but that is only used for the speed of the animation
+        self.moved = self.moved + n if n else 0
+        self.bar.moved += n
+        self.share = max(self.share, min(self.moved / self.size, 1))
+
+
+class Flight:
+    """A file flying through the animation."""
+
+    def __init__(self, mark, angle, share=0, boxed=False):
+        self.mark, self.angle = mark, angle
+        self.share = share  # how much of the way it has come
+        self.boxed = boxed  # on its way into the box or out of it, instead of in the tunnel
+        # how far it is from the box in the middle to its place in the tunnel, and whether it is
+        # going there (1), back (-1) or neither (0)
+        self.apart, self.parting = 1, 0
+
+
+# the characters that stand for kinds of files in the animation
+TEXT_MARK, ARCHIVE_MARK, LOCK_MARK = "≡", "#", "🔒"  # the last is two columns wide
+MARKS = {ext: mark for mark, exts in {
+    ARCHIVE_MARK: "zip 7z rar tar gz tgz bz2 tbz2 xz txz zst tzst jar",
+    "λ": "py pyi ipynb js mjs cjs jsx ts tsx vue svelte html htm css scss sass less c h cc cpp hpp "
+         "cs go rs java kt kts scala swift m rb php pl lua r jl hs ml ex exs erl clj dart zig nim "
+         "asm s sh bash zsh fish bat cmd ps1 sql json jsonc yaml yml toml xml cmake gradle",
+    "▦": "csv tsv xls xlsx xlsm ods numbers parquet db sqlite sqlite3",
+    "A": "ttf otf ttc woff woff2",
+    "◉": "iso img dmg exe msi deb rpm apk appimage pkg bin so dll",
+}.items() for ext in exts.split()}
+
+
+def file_mark(name, unlocked=False):
+    """The mark for a file. unlocked is for when the password is known already: a lock means
+    that it still has to be entered."""
+    name = re.sub(r"\.part\d+$", "", name).lower()
+    if unlocked:
+        name = GPG_NAME.sub("", name)
+    elif GPG_NAME.search(name):
+        return LOCK_MARK
+    mark = MARKS.get(name.rpartition(".")[2])
+    if mark:
+        return mark
+    kind = mimetypes.guess_type(name)[0] or ""
+    return {"image": "▲", "audio": "♪", "video": "►"}.get(kind.split("/")[0], TEXT_MARK)
+
+
+def varied(marks):
+    """The marks to show if there are too many: one of each kind first, then the second of
+    each, and so on."""
+    seen, order = collections.Counter(), []
+    for mark in marks:
+        order.append((seen[mark], mark))
+        seen[mark] += 1
+    order.sort(key=lambda item: item[0])
+    return [mark for _, mark in order[:Wormhole.KINDS]]
+
+
+def name_marks(names):
+    """The marks for what is in an archive. Folders end with a slash, and don't count."""
+    names = [name for name in names if not name.endswith("/")]
+    return varied(map(file_mark, names[::len(names) // 2000 + 1]))  # enough to go by
+
+
+def contents(sources):
+    """The names of the files in sources."""
+    for src in sources:
+        if os.path.isdir(src):
+            for _, _, files in os.walk(src):
+                yield from files
+        else:
+            yield os.path.basename(src)
+
+
+def piece_marks(files, plen):
+    """For each piece of plen bytes, the marks of files in it that can be shown. files is a
+    list of (mark, size), in the order in which they are transferred."""
+    marks, pos = [[] for _ in range(math.ceil(sum(n for _, n in files) / plen))], 0
+    for mark, n in files:
+        for i in range(pos // plen, (pos + n - 1) // plen + 1):
+            marks[i].append(mark)
+        pos += n
+    return [varied(found) for found in marks]
+
+
+def shape(mark, size):
+    """The lines that draw a file, from size 0, far away, to 3, the box in the middle."""
+    if size == 0:
+        return ("▪",)
+    line = "─" * cells(mark)
+    return ((f"[{mark}]",), (f"┌{line}┐", f"│{mark}│", f"└{line}┘"),
+            (f"┌─{line}─┐", f"│ {mark} │", f"└─{line}─┘"))[size - 1]
+
+
 class Wormhole:
     """The animation: a tunnel of rings that spiral into the middle when sending, and out of it
-    when receiving, changing colour as they go. Files fly along during the transfer."""
+    when receiving, changing colour as they go. During a transfer the files fly along, it turns
+    faster or slower when the speed is above or below average, and near the end it glows.
+    Packing and unpacking are a scene without the tunnel: files go into a box in the middle, or
+    come out of it. For the transfer, the box splits up into the files that fly along."""
     SHADES = " .:-=+*#%@"
-    TRIP = 2.6   # seconds a file takes
+    TRIP = 2.6   # seconds a file takes at the normal speed
     FILES = 5    # how many are on their way at once
-    LARGE, SMALL = ("┌─┐", "│≡│", "└─┘"), ("[≡]",)
+    KINDS = 8    # how many files of a piece can be shown
+    PART = 0.6   # seconds the box takes to split up, or to be put together again
+    OWED = 6     # how many files are shown being packed or unpacked, even if it was quicker
+    RECENT = 1.5  # seconds over which the current speed is measured
+    AURA = 0.6   # the share of a transfer after which the glow around it begins
+    COLLAPSE, FLASH = 0.45, 0.12  # seconds the ending takes
 
     def __init__(self, height, outward=False):
         self.height, self.width, self.outward = height, self.width_for(height), outward
+        self.phase, self.pace = 0, 1  # how far it has turned, and how fast it does
+        self.aura = self.target = 0  # how strong the glow around it is, and is becoming
+        # the transfer, how long it has taken, and its bytes: all, and mostly the latest ones
+        self.bar, self.took, self.moved, self.recent = None, 0, 0, 0
+        # the files on their way, the marks of the next ones, how many there have been, and how
+        # long ago the last one set off, as a share of a trip
+        self.flights, self.marks = [], collections.deque(maxlen=2 * self.KINDS)
+        self.count, self.launched = 0, 1
+        # the mark of the box in the middle, if any, the one it gets when all files are in, and
+        # the last one, which is still there while the box shrinks
+        self.box = self.sealed = self.symbol = None
+        self.size = 0  # of the box, up to 1
+        self.items = collections.deque(maxlen=2 * self.KINDS)  # marks of what goes in or out
+        self.busy = False  # whether the box is being worked on
+        self.owed = 0  # how many files still have to go into it or come out
+        self.leaving = False  # whether the box will split up, as soon as all is in
+        self.shaken = 0  # seconds it still shakes, because the password was wrong
+        self.rested = self.late = 0  # seconds since all is in, and since it should have left
+        self.open = 0  # how far the tunnel has opened
+        self.waiting, self.calm = False, 0  # for the sender, and how much it shows
+        self.ending = None  # seconds since the ending began
+        self.grey = False
         self.cells = []  # for each row, (distance from the middle, angle) of every cell
         for y in range(height):
             row = []
@@ -270,13 +405,131 @@ class Wormhole:
     def width_for(height):
         return 4 * height + 16  # the tunnel looks round, with room for files at the sides
 
+    def clear(self):
+        self.flights, self.target = [], 0
+        self.unbox()
+
+    def unbox(self):
+        """Make the box go away, with the files that still had to go into it or come out."""
+        self.box = self.sealed = None
+        self.owed, self.leaving = 0, False
+        self.items.clear()
+        self.flights = [flight for flight in self.flights if not flight.boxed]
+
+    def gather(self, box):
+        """Put what is in the tunnel together into a box in the middle. Without box, only take
+        away the one there is."""
+        self.unbox()
+        self.box, self.rested = box, 0
+        if box:
+            for flight in self.flights:
+                flight.parting = -1
+
+    def split(self):
+        """Let the box split up into files, spread out as if they had been flying for a while."""
+        mark = self.sealed or self.box
+        self.unbox()
+        for i in reversed(range(self.FILES)):
+            flight = Flight(mark, self.count * 2.4, i / self.FILES)
+            flight.apart, flight.parting = 0, 1
+            self.flights.append(flight)
+            self.count += 1
+        self.launched = 0
+
+    def settled(self):
+        """Whether the files that went into the box or came out of it have been shown."""
+        return not self.owed and not self.leaving and all(
+            flight.share > 0.6 if flight.boxed else not flight.parting for flight in self.flights)
+
+    def advance(self, dt, bar):
+        """Move everything on by dt seconds. bar is the transfer going on, if any."""
+        dt = min(dt, 0.5)  # it may have been stopped with Ctrl-Z
+        if bar is not self.bar:
+            self.bar, self.took, self.moved, self.recent = bar, 0, 0, 0
+            self.launched = 1
+        pace = 1
+        if bar:
+            moved = bar.moved
+            self.took += dt
+            self.recent = self.recent * math.exp(-dt / self.RECENT) + moved - self.moved
+            self.moved = moved
+            share = bar.share()
+            # when all has been sent, it only waits for the server to confirm that
+            pace = self.compare() if share < 1 else 1
+            self.target = max(0, (share - self.AURA) / (1 - self.AURA))
+        elif self.waiting:
+            pace = 0.3
+        elif self.box:
+            self.target = 0
+        # without a transfer the glow stays, as there may be things left to do after it
+        ease = 1 - math.exp(-dt / 0.4)
+        self.pace += (pace - self.pace) * ease
+        self.aura += (self.target - self.aura) * ease
+        self.phase += 5 * self.pace * dt
+        self.shaken = max(0, self.shaken - dt)
+        self.calm += (self.waiting - self.calm) * ease
+        self.size += (bool(self.box) - self.size) * ease
+        self.open += ((not self.box) - self.open) * (1 - math.exp(-dt / 0.25))
+        self.symbol = self.box or self.symbol
+        if self.box:
+            self.pack(dt)
+        # around the box they are quicker, and closer together
+        step = 1.6 * dt / self.TRIP if self.box else self.pace * dt / self.TRIP
+        gap = 1 / (8 if self.box else self.FILES)
+        for flight in self.flights:
+            if flight.parting:
+                flight.apart += flight.parting * dt / self.PART
+                if flight.apart >= 1:
+                    flight.parting = 0
+            else:
+                flight.share += step
+        self.flights = [f for f in self.flights if f.share < 1 and (f.parting >= 0 or f.apart > 0)]
+        if any(flight.parting > 0 for flight in self.flights):
+            return
+        self.launched += step
+        marks = self.items if self.box else self.marks
+        if marks and self.launched >= gap and (self.busy or self.owed if self.box else bar):
+            mark = marks.popleft()
+            marks.append(mark)  # again later, unless newer ones push it out
+            self.flights.append(Flight(mark, self.count * 2.4, boxed=bool(self.box)))
+            self.count += 1
+            # what is left over counts for the next one, so they stay evenly spaced
+            self.launched = 0 if self.launched >= 1 else self.launched - gap
+            self.owed = max(0, self.owed - 1)
+
+    def pack(self, dt):
+        """Lock the box when all files are in, and split it up after that if it has to leave. When
+        receiving, it only was about the password, so then it just goes away."""
+        self.late = self.late + dt if self.leaving else 0
+        if self.owed or self.flights:
+            self.rested = 0
+        else:
+            self.rested += dt
+            if self.sealed and self.rested > 0.15:
+                self.box, self.sealed, self.rested = self.sealed, None, 0
+        if self.leaving and (self.rested > 0.3 and not self.sealed or self.late > 2):
+            if self.outward:
+                self.unbox()
+            else:
+                self.split()
+
+    def compare(self):
+        """How fast data has been moving lately compared to the average of this transfer: 1 is
+        the same, and 0 that it has stalled."""
+        if not self.moved:
+            return 1 if self.took < 3 else 0  # it takes a moment to begin
+        lately = self.recent / (self.RECENT * (1 - math.exp(-self.took / self.RECENT)) or 1)
+        pace = lately * self.took / self.moved
+        return 0 if pace < 0.05 else min(pace, 2.5)
+
     def palette(self, t):
         """The escape code for each shade at t seconds."""
         codes = []
         for level in range(len(self.SHADES)):
             depth = level / (len(self.SHADES) - 1)
             pulse = 0.85 + 0.15 * math.sin(2.5 * t)
-            rgb = colorsys.hsv_to_rgb((0.72 + t / 12 + 0.18 * depth) % 1, 0.9 - 0.45 * depth,
+            rgb = colorsys.hsv_to_rgb((0.72 + t / 12 + 0.18 * depth) % 1,
+                                      0 if self.grey else 0.9 - 0.45 * depth,
                                       (0.35 + 0.65 * depth) * pulse)
             if os.environ.get("COLORTERM") in ("truecolor", "24bit"):
                 codes.append("38;2;{};{};{}".format(*(round(c * 255) for c in rgb)))
@@ -285,41 +538,87 @@ class Wormhole:
                 codes.append(f"38;5;{16 + 36 * r + 6 * g + b}")
         return codes
 
-    def files(self, t, since):
-        """(row, column, character) of the files in flight, which began at since."""
-        for slot in range(self.FILES):
-            trip, share = divmod((t - since) / self.TRIP - slot / self.FILES, 1)
-            if trip < 0:
-                continue
-            near = 1 - share if self.outward else share  # 1 is in the middle
-            dist = 1.35 * (1 - near ** 2)
-            angle = (trip * self.FILES + slot) * 2.4 + 2.5 * near ** 2  # spread out evenly
-            x = self.width / 2 + dist * math.cos(angle) * 2 * self.height
-            y = self.height / 2 + dist * math.sin(angle) * self.height / 2
-            shape = (self.LARGE if dist > 0.7 else self.SMALL if dist > 0.35
-                     else ("▪",) if dist > 0.12 else ())
-            for i, line in enumerate(shape):
-                for j, char in enumerate(line):
-                    yield int(y) + i - len(shape) // 2, int(x) + j - len(line) // 2, char
+    def files(self, t):
+        """(row, column, character) of the files in flight, and of the box in the middle."""
+        def place(lines, x, y):
+            for i, line in enumerate(lines):
+                # nothing comes after a lock, because it covers the next column too
+                chars = [c for char in line for c in ([char, ""] if char == LOCK_MARK else [char])]
+                for j, char in enumerate(chars):
+                    yield int(y) + i - len(lines) // 2, int(x) + j - len(chars) // 2, char
 
-    def frame(self, t, since=None):
-        """The rows at t seconds, with files if a transfer has been going on since then."""
+        middle = self.width / 2, self.height / 2
+        for flight in self.flights:
+            near = 1 - flight.share if self.outward else flight.share  # 1 is in the middle
+            dist = 1.35 * (1 - near ** 2)
+            angle = flight.angle
+            if not flight.boxed:
+                angle -= 2.5 * near ** 2  # turning the same way as the tunnel
+            apart = min(max(flight.apart, 0), 1)
+            dist *= apart * (2 - apart)  # slowing down towards its place
+            size = 2 if flight.boxed else (dist > 0.35) + (dist > 0.7)
+            if dist > 0.12:
+                yield from place(shape(flight.mark, size),
+                                 middle[0] + dist * math.cos(angle) * 2 * self.height,
+                                 middle[1] + dist * math.sin(angle) * self.height / 2)
+        size = self.size * self.shrunk()  # drawn last, so files disappear under it
+        if self.symbol and size > 0.1:
+            shake = 0
+            if self.shaken or self.box == LOCK_MARK and self.busy and t % 1.2 < 0.4:
+                shake = 1 if t % 0.2 < 0.1 else -1
+            yield from place(shape(self.symbol, (size > 0.3) + (size > 0.55) + (size > 0.8)),
+                             middle[0] + shake, middle[1])
+
+    def shrunk(self):
+        """The size everything has left during the ending."""
+        return 1 if self.ending is None else max(0, 1 - self.ending / self.COLLAPSE)
+
+    def level(self, dist, angle):
+        """Which shade a cell of the tunnel has."""
+        if not 0.13 < dist < 1:
+            return 0
+        # the log packs the rings closer towards the middle
+        wave = math.sin(7 * math.log(dist) + 2 * angle - (1 if self.outward else -1) * self.phase)
+        return round((wave + 1) / 2 * min(1, (1 - dist) * 5) * (len(self.SHADES) - 1))
+
+    def halo(self, dist, t):
+        """Which shade the glow around the tunnel has."""
+        if dist < 0.85:
+            return 0
+        strength = self.aura * (0.85 + 0.15 * math.sin(4 * t))
+        return round(5 * strength * max(0, 1 - abs(dist - 1) / 0.4))
+
+    def frame(self, t):
+        """The rows, with the colours at t seconds."""
+        # it makes some room for the glow, as there is none above and below
+        reach = 1 - 0.2 * self.aura
+        reach *= 1 - self.calm * (0.15 + 0.12 * math.sin(1.6 * t))  # like breathing
+        reach *= self.open * self.shrunk()
         palette = self.palette(t)
-        flying = {(y, x): c for y, x, c in self.files(t, since)} if since is not None else {}
-        way = 1 if self.outward else -1
+        # the glow uses thin characters in the brightest colour
+        bright, top = palette[-1], len(self.SHADES) - 1
+        flying = {(y, x): c for y, x, c in self.files(t)}
+        for (y, x), char in flying.items():  # half a lock would move the rest of the row
+            if char == LOCK_MARK and (flying.get((y, x + 1)) != "" or x + 1 >= self.width) \
+                    or char == "" and (flying.get((y, x - 1)) != LOCK_MARK or x < 1):
+                flying[y, x] = " "
         rows = []
         for y, cells_ in enumerate(self.cells):
             row, last = "", None
             for x, (dist, angle) in enumerate(cells_):
                 char, code = flying.get((y, x)), "1;97"
-                if not char:
-                    level = 0
-                    if 0.13 < dist < 1:  # the log packs the rings closer towards the middle
-                        wave = math.sin(7 * math.log(dist) + 2 * angle - way * 5 * t)
-                        level = round((wave + 1) / 2 * min(1, (1 - dist) * 5)
-                                      * (len(self.SHADES) - 1))
-                    char, code = self.SHADES[level], palette[level]
-                if COLOR and char != " " and code != last:
+                if char is not None:
+                    pass
+                elif self.shrunk() and reach < 0.05:  # no tunnel
+                    char = " "
+                elif self.shrunk():
+                    level, halo = self.level(dist / reach, angle), self.halo(dist / reach, t)
+                    char, code = self.SHADES[max(level, halo)], palette[level]
+                    if halo > level:
+                        code = bright
+                else:  # it has collapsed, and flashes in the middle
+                    char = self.SHADES[round(max(0, 1 - dist / 0.4) * top)]
+                if COLOR and char.strip() and code != last:
                     row += f"\033[0;{code}m"
                     last = code
                 row += char
@@ -332,11 +631,13 @@ class Screen:
     logged since it started, and the progress bar as the last line. Only one is active, and
     only on a terminal."""
     active = None
+    transferred = False  # whether a transfer was completed, for the ending
 
     def __init__(self, outward=False):
         self.outward, self.lines, self.bar, self.wormhole = outward, [], None, None
         self.keys, self.stop, self.began = Keys(), threading.Event(), time.monotonic()
-        self.since = None  # when the transfer began
+        self.drawn = self.began  # when the animation was last moved on
+        self.ending = None  # when the ending began
         self.asking = None  # the question on the last line, with what has been typed
         self.shown, self.last = [], ""  # the animation and last line as they were last drawn
         self.squeezed = False  # whether the window has been too small since the last drawing
@@ -366,8 +667,58 @@ class Screen:
         self.thread.start()
 
     @classmethod
-    def close(cls, erase=False):
-        """Stop drawing. The animation stays as a still picture, unless it has to be erased."""
+    def stage(cls, box, marks=(), more=False):
+        """Show files with these marks going into a box in the middle, or coming out of it. With
+        more, they are added to those from before. box is the mark on the box itself."""
+        with OUTPUT:
+            if cls.active and cls.active.wormhole:
+                wormhole = cls.active.wormhole
+                if not more or not wormhole.box:
+                    wormhole.gather(box)
+                wormhole.items.extend(marks)
+                wormhole.owed = min(wormhole.owed + len(marks), wormhole.OWED)
+
+    @classmethod
+    def shake(cls):
+        """Shake the box, for a wrong password."""
+        with OUTPUT:
+            if cls.active and cls.active.wormhole:
+                cls.active.wormhole.shaken = 0.5
+
+    @classmethod
+    def seal(cls, box):
+        """Change the mark on the box, once all files are in."""
+        with OUTPUT:
+            if cls.active and cls.active.wormhole:
+                cls.active.wormhole.sealed = box
+
+    def settled(self):
+        """Whether the last files have come out of the box, or can't be shown any more."""
+        with OUTPUT:
+            return not (self.wormhole and self.front) or self.wormhole.settled()
+
+    @classmethod
+    def finish(cls):
+        """After a successful transfer: let the tunnel collapse, and leave the still picture."""
+        self = cls.active
+        if not self or not cls.transferred:
+            return
+        # Ctrl-C only skips this, as everything has been done
+        with contextlib.suppress(KeyboardInterrupt):
+            limit = time.monotonic() + 2
+            while not self.settled() and time.monotonic() < limit:
+                time.sleep(0.05)
+            with OUTPUT:
+                if not self.wormhole or not self.front or not self.foreground():
+                    return
+                self.wormhole.flights = []
+                self.ending = time.monotonic()
+            time.sleep(Wormhole.COLLAPSE + Wormhole.FLASH)
+
+    @classmethod
+    def close(cls, erase=False, failed=False):
+        """Stop drawing. The animation stays as a still picture, unless it has to be erased. It
+        is grey if wh failed."""
         self = cls.active
         if not self:
             return
@@ -379,7 +730,10 @@ class Screen:
             if erase and self.front:
                 self.erase()
             elif self.wormhole:
-                self.since = None  # without files halfway
+                self.wormhole.clear()  # without files halfway
+                self.wormhole.size, self.wormhole.calm, self.wormhole.open = 0, 0, 1
+                self.wormhole.waiting = False
+                self.wormhole.aura, self.wormhole.grey, self.ending = 0, failed, None
                 self.draw()
             self.write("\033[?25h")
             cls.active = None
@@ -507,8 +861,12 @@ class Screen:
 
     def picture(self):
         now = time.monotonic()
-        since = None if self.since is None else self.since - self.began
-        return [*self.wormhole.frame(now - self.began, since), ""]
+        self.wormhole.busy = bool(self.bar and self.bar.boxed)
+        self.wormhole.waiting = bool(self.bar and self.bar.calm)
+        self.wormhole.advance(now - self.drawn, self.bar if self.bar and self.bar.files else None)
+        self.wormhole.ending = None if self.ending is None else now - self.ending
+        self.drawn = now
+        return [*self.wormhole.frame(now - self.began), ""]
 
     def fits(self, lines):
         size = self.size()
@@ -591,24 +949,43 @@ class Screen:
 class Bar:
     """A progress bar, only drawn on a terminal. Without a total it shows the time, and the size
     so far if there is one. A passing one shows up if the work takes a moment, and is wiped when
-    done. With files, they fly through the animation meanwhile."""
+    done. With files, they fly through the animation meanwhile. boxed is for work on the box that
+    Screen.stage() shows, and calm for waiting."""
 
-    def __init__(self, verb, total=None, passing=False, files=False):
+    def __init__(self, verb, total=None, passing=False, files=False, boxed=False, calm=False):
         self.verb, self.passing, self.files = verb, passing, files
+        self.boxed, self.calm = boxed, calm
         self.total = total if total is None else max(total, 1)
         self.count, self.start = 0, time.monotonic()
+        self.pieces = []  # for the animation, like the rest
+        self.moved = 0  # bytes so far, with those of unfinished pieces and failed attempts
 
     def __enter__(self):
         with OUTPUT:
             if Screen.active:
                 Screen.active.bar = self
-                Screen.active.since = time.monotonic() if self.files else None
+                if self.files and Screen.active.wormhole:
+                    Screen.active.wormhole.leaving = bool(Screen.active.wormhole.box)
                 Screen.active.draw()
         return self
 
     def add(self, n):
         with OUTPUT:
             self.count += n
+
+    def piece(self, marks, size):
+        """Begin a piece of size bytes, with files that have these marks. Returns what
+        request() needs to report its progress."""
+        piece = Piece(self, size)
+        with OUTPUT:
+            self.pieces.append(piece)
+            if Screen.active and Screen.active.wormhole:
+                Screen.active.wormhole.marks.extend(marks)
+        return piece
+
+    def share(self):
+        """How much has been transferred, with the unfinished pieces."""
+        return min(sum(piece.share * piece.size for piece in self.pieces) / self.total, 1)
 
     def visible(self):
         return not self.passing or time.monotonic() - self.start > 0.5
@@ -634,10 +1011,14 @@ class Bar:
         bar = style("━" * full, GREEN) + style("━" * (size - full), DIM) if size >= 5 else ""
         return f"  {self.verb} {bar}{info}"
 
-    def __exit__(self, *_):
+    def __exit__(self, failed, *_):
         with OUTPUT:
+            if self.files and not failed:
+                Screen.transferred = True
             if Screen.active:
-                Screen.active.bar = Screen.active.since = None
+                Screen.active.bar = None
+                if failed and Screen.active.wormhole:
+                    Screen.active.wormhole.clear()
                 if self.passing:
                     Screen.active.draw()
                 else:
@@ -936,19 +1317,42 @@ def pause(attempt):
 
 
 def request(url, method="GET", body=None, headers=None, raw=False, retries=5,
-            errors=None):
-    """errors maps HTTP status codes to friendlier messages."""
+            errors=None, progress=None):
+    """errors maps HTTP status codes to friendlier messages. progress is called with 0 when an
+    attempt begins, and then with the size of each part of the body that was sent, or received
+    if there is none to send."""
     hdrs = {"User-Agent": UA, **(headers or {})}
     data = body
     if body is not None and not raw:
         data = json.dumps(body).encode()
         hdrs["Content-Type"] = "application/json"
+    if progress and data is not None:
+        hdrs["Content-Length"] = str(len(data))
+
+    def sending():
+        view = memoryview(data)
+        for i in range(0, len(view), BLOCK):
+            yield view[i:i + BLOCK]
+            progress(len(view[i:i + BLOCK]))
+
+    def receiving(r):
+        out = bytearray()
+        while block := r.read(BLOCK):
+            out += block
+            progress(len(block))
+        if r.length:  # unlike read() for everything, this doesn't notice by itself
+            raise http.client.IncompleteRead(bytes(out), r.length)
+        return bytes(out)
+
     for attempt in range(1, retries + 1):
         try:
-            req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+            if progress:
+                progress(0)
+            req = urllib.request.Request(url, headers=hdrs, method=method,
+                                         data=sending() if progress and data is not None else data)
             began = time.monotonic()
             with urllib.request.urlopen(req, timeout=120) as r:
-                out = r.read()
+                out = receiving(r) if progress and data is None else r.read()
                 detail(f"{method} {url} -> {r.status}, {time.monotonic() - began:.2f}s")
                 return json.loads(out) if out and not raw else out
         except urllib.error.HTTPError as e:
@@ -1071,14 +1475,18 @@ def upload(path, name, lifetime=None, max_downloads=None, start=0, size=None, on
             tokens += request(f"{API}/room/{rid}/b2/auth-upload", "POST",
                               {"numTokens": n}, headers=auth)
 
+        marks = piece_marks(list(zip([file_mark(n) for _, n in files or [(path, name)]], lengths)),
+                            plen)
+
         # pass 2: re-encrypt (same salt = identical bytes) and upload pieces to B2
         def put(i, data):
             if hashlib.sha1(data).digest() != hashes[i]:
                 sys.exit("wh: file changed during upload, aborting")
+            piece = bar.piece(marks[i], len(data))
             for attempt in range(1, 8):
                 tok = tokens[i]
                 try:
-                    request(tok["uploadUrl"], "POST", data, raw=True, retries=1, headers={
+                    request(tok["uploadUrl"], "POST", data, raw=True, retries=1, progress=piece, headers={
                         "Authorization": tok["authorizationToken"],
                         "X-Bz-File-Name": f"{rid}/{i}",
                         "X-Bz-Content-Sha1": hashes[i].hex(),
@@ -1375,19 +1783,25 @@ class Note:
 
     def ask(self, name, passwords):
         """Ask for the password, and add it to passwords if it is right."""
-        while self.locked and shutil.which("gpg"):
+        if not self.locked or not shutil.which("gpg"):
+            return
+        Screen.stage(LOCK_MARK)
+        while self.locked:
             try:
                 pw = Screen.prompt(f"password for {name} (empty to skip): ", hidden=True)
             except EOFError:
-                return
+                pw = ""
             except KeyboardInterrupt:
                 sys.exit("wh: cancelled")
             if not pw:
+                Screen.stage(None)
                 return
             if self.unlock(pw):
                 passwords.append(pw)
+                Screen.stage(TEXT_MARK)  # the note
             else:
                 warn("wrong password, try again")
+                Screen.shake()
 
     def rows(self):
         return [("Note", "locked, needs the password")] if self.locked else note_rows(self.text)
@@ -1426,7 +1840,7 @@ def open_room(rid, master):
                 step("the sender is still uploading, waiting…")
                 waiting = True
                 errors[404] = errors[410] = "the sender stopped the upload, or the link expired"
-                animation.enter_context(Bar("waiting", passing=True))
+                animation.enter_context(Bar("waiting", passing=True, calm=True))
             time.sleep(5)
     meta = decrypt_meta(master, salt, base64.b64decode(room["encryptedTorrentFile"]))
     return auth, bdecode(meta), room
@@ -1475,10 +1889,13 @@ def download(rid, master, folder, into=None, raw=False, passwords=None):
     b2 = request(f"{API}/room/{rid}/b2/auth-download", "POST", headers=auth,
                  errors={410: USED_UP})
 
+    marks = piece_marks([(file_mark(parts[-1], bool(passwords)), n) for parts, n in files], plen)
+
     def get(i):
+        piece = bar.piece(marks[i], min(plen, total - i * plen))
         for _ in range(3):
             data = request(f"{b2['downloadUrl']}/file/{BUCKET}/{rid}/{i}", raw=True, retries=7,
-                           headers={"Authorization": b2["authorizationToken"]})
+                           progress=piece, headers={"Authorization": b2["authorizationToken"]})
             if hashlib.sha1(data).digest() == hashes[i * 20:i * 20 + 20]:
                 return data
             detail(f"piece {i} is damaged")
@@ -1555,6 +1972,8 @@ def decrypt(path, target, kind, passwords):
     known = list(passwords)
     while True:
         asked = not known
+        if asked:
+            Screen.stage(LOCK_MARK)
         try:
             pw = known.pop() if known else Screen.prompt(
                 f"password for {name} (empty to skip): ", hidden=True)
@@ -1563,16 +1982,18 @@ def decrypt(path, target, kind, passwords):
         if not pw:
             return False
         step("decrypting…")
-        with Bar("decrypting", passing=True):
+        with Bar("decrypting", passing=True, boxed=True):
             res = subprocess.run(cmd + GPG_PASSWORD + ["--decrypt", path],
                                  input=pw.encode() + b"\n", capture_output=True)
         if res.returncode == 0:
             if asked:
                 passwords.append(pw)
+            Screen.stage(file_mark(target))  # without the lock
             return True
         err = res.stderr.decode(errors="replace").strip()
         if asked or "Bad session key" not in err:
             warn("wrong password, try again" if "Bad session key" in err else err)
+            Screen.shake()
 
 
 TAR_ERRORS = (tarfile.TarError, OSError, EOFError, ValueError, zlib.error)
@@ -1589,6 +2010,8 @@ def untar(path, folder):
 
     def check(member, dest):
         detail_path(member.name)
+        if member.isfile():
+            Screen.stage(ARCHIVE_MARK, [file_mark(member.name)], more=True)
         try:
             return tarfile.data_filter(member, dest)
         except (tarfile.AbsoluteLinkError, tarfile.LinkOutsideDestinationError,
@@ -1606,7 +2029,8 @@ def untar(path, folder):
 
 
 def is_tar(path):
-    """Whether tar can read it and finds something inside (compression is detected)."""
+    """Whether tar can read it and finds something inside (compression is detected). That is
+    shown then, as it is about to be unpacked."""
     if not GNU_TAR:
         try:
             with tarfile.open(path) as t:
@@ -1614,7 +2038,11 @@ def is_tar(path):
         except TAR_ERRORS:
             return False
     res = subprocess.run(["tar", "-tf", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    return res.returncode == 0 and bool(res.stdout)
+    if res.returncode == 0 and res.stdout:
+        Screen.stage(ARCHIVE_MARK, name_marks(res.stdout.decode(errors="replace").splitlines()),
+                     more=True)
+        return True
+    return False
 
 
 def is_zip(path, encrypted):
@@ -1634,6 +2062,7 @@ def unzip(path, folder):
             if sum(i.file_size for i in items) > shutil.disk_usage(folder).free:
                 warn("not enough disk space to unpack this")
                 return False
+            Screen.stage(ARCHIVE_MARK, name_marks([i.filename for i in items]), more=True)
             for i in items:
                 # extract() keeps everything inside folder, but drops these two
                 detail_path(i.filename)
@@ -1657,19 +2086,22 @@ def unzip(path, folder):
 def unpack(path, tmp, passwords):
     """Decrypt and untar or unzip path as far as possible. Returns the paths to keep."""
     encrypted = False
+    if file_mark(path, bool(passwords)) == ARCHIVE_MARK:
+        Screen.stage(ARCHIVE_MARK)
     kind = gpg_kind(path)
     if kind:
         name = GPG_NAME.sub("", os.path.basename(path)) or "decrypted"
         target = os.path.join(tempfile.mkdtemp(dir=tmp), name)
         if not decrypt(path, target, kind, passwords):
             warn("not decrypted, keeping the encrypted file")
+            Screen.stage(None)
             return [path]
         path, encrypted = target, True
     # an encrypted file may have lost its .tar name, so there the contents decide
     if (encrypted or TAR_NAME.search(path)) and is_tar(path):
         step(f"unpacking {os.path.basename(path)}…")
         folder = tempfile.mkdtemp(dir=tmp)
-        with Bar("unpacking", passing=True):
+        with Bar("unpacking", passing=True, boxed=True):
             unpacked = untar(path, folder)
         os.chmod(folder, 0o700)  # a "." entry in the tar can change this
         if unpacked:
@@ -1678,7 +2110,7 @@ def unpack(path, tmp, passwords):
     elif is_zip(path, encrypted):
         step(f"unpacking {os.path.basename(path)}…")
         folder = tempfile.mkdtemp(dir=tmp)
-        with Bar("unpacking", passing=True):
+        with Bar("unpacking", passing=True, boxed=True):
             unpacked = unzip(path, folder)
         if unpacked:
             return [os.path.join(folder, n) for n in sorted(os.listdir(folder))]
@@ -1715,7 +2147,7 @@ def place(path, folder):
     return name
 
 
-def join_parts(index, folder, link, note):
+def join_parts(index, folder, link, note, passwords):
     """Download the parts listed in index into one file in folder. Returns its path.
     Parts that an earlier try finished are kept."""
     name, parts = index
@@ -1738,7 +2170,7 @@ def join_parts(index, folder, link, note):
             step(f"part {i} of {len(parts)} ({human(n)})")
             f.seek(start)
             f.truncate()  # drop what a broken-off try left of this part
-            download(*link, folder, into=f)
+            download(*link, folder, into=f, passwords=passwords)
             if f.tell() != end:
                 raise ValueError(f"part {i} has the wrong size")
             f.flush()
@@ -1780,7 +2212,7 @@ def receive(rid, master, raw=False, into=None):
                         os.makedirs(partial, exist_ok=True)
                         os.replace(only, saved_index)
                 if index:
-                    finish(join_parts(index, partial, room_link(rid, master), note),
+                    finish(join_parts(index, partial, room_link(rid, master), note, passwords),
                            tmp, raw)
                     shutil.rmtree(partial)
                     return
@@ -1975,7 +2407,7 @@ def is_text(start):
 
 def save_piped(start, piped, target, password=None):
     """Write what is piped in to target, encrypted if there is a password. Returns its size."""
-    with Bar("reading", passing=True) as bar:
+    with Bar("reading", passing=True, boxed=bool(password)) as bar:
         def write(out):
             chunk = start
             while chunk:
@@ -1985,6 +2417,7 @@ def save_piped(start, piped, target, password=None):
             return True
 
         if password:
+            Screen.stage(LOCK_MARK, [file_mark(GPG_NAME.sub("", target))])
             if not lock(write, target, password):
                 sys.exit("wh: encrypting failed, nothing uploaded")
         else:
@@ -2170,8 +2603,12 @@ def main():
         else:
             target = os.path.join(tmp, name)
             step("packing…")
-            with Bar("packing", passing=True):
+            with Bar("packing", passing=True, boxed=True):
+                if Screen.active and Screen.active.wormhole:
+                    Screen.stage(ARCHIVE_MARK, name_marks(contents(sources)))
                 pack(sources, target, password, as_zip)
+            if password:
+                Screen.seal(LOCK_MARK)
         if files:
             sizes = [os.path.getsize(path) for path, _ in files]
             size = sum(sizes)
@@ -2260,8 +2697,10 @@ if __name__ == "__main__":
         sig = getattr(signal, name, None)
         if sig and signal.getsignal(sig) == signal.SIG_DFL:  # leaves nohup alone
             signal.signal(sig, lambda *_: sys.exit("\nwh: stopped"))
+    problem = None
     try:
         main()
+        Screen.finish()
     except KeyboardInterrupt:
         problem = "\nwh: cancelled"
     except OSError as e:
@@ -2270,10 +2709,8 @@ if __name__ == "__main__":
         if not isinstance(e.code, str):
             raise
         problem = e.code
-    else:
-        problem = None
     finally:
-        Screen.close()
+        Screen.close(failed=bool(problem))
     if problem:
         log(style(problem, RED))
         with contextlib.suppress(OSError):
