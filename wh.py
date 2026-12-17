@@ -2,7 +2,8 @@
 """wh: send and receive files and folders through wormhole.app, end-to-end encrypted.
 
 send:     wh <folder-or-file>... [-n NAME] [-z] [-a] [-p] [-e 1h|2h|6h|12h|24h]
-             [-l 1|5|10|20|50|100] [-m NOTE] [-c | -u] [--split] [-v]
+             [-l 1|5|10|20|50|100] [-m NOTE] [-x PATTERN]... [--gitignore] [-c | -u]
+             [--split] [-v]
           <command> | wh - [-n NAME] [...]
 receive:  wh            (then paste the link)
           wh '<link>' [-d FOLDER] [--raw] [-v]
@@ -42,6 +43,8 @@ import codecs
 import collections
 import colorsys
 import contextlib
+import fnmatch
+import functools
 import getpass
 import glob
 import gzip
@@ -130,6 +133,8 @@ def is_terminal():
 
 
 VERBOSE = False
+EXCLUDE = []       # the patterns given with -x
+GITIGNORE = False  # whether to leave out what git ignores
 ANIMATE = not os.environ.get("WH_NO_ANIMATION")
 OUTPUT = threading.RLock()  # held while writing, because bars are drawn from a thread
 TERMINAL = is_terminal()
@@ -328,7 +333,7 @@ def contents(sources):
     """The names of the files in sources."""
     for src in sources:
         if os.path.isdir(src):
-            for _, _, files in os.walk(src):
+            for _, _, files in tree(src):
                 yield from files
         else:
             yield os.path.basename(src)
@@ -2335,28 +2340,82 @@ def ask_password():
     return pw
 
 
-def walk(sources):
-    """(path, name with folders) of every file and folder in sources. Links are replaced by
-    the file they point to, because not every system has them."""
-    def check(path, name):
-        if os.path.isfile(path) or os.path.isdir(path) and not os.path.islink(path):
-            yield path, name.replace(os.sep, "/")
-        else:
-            warn(f"leaving out {safe_part(os.fsencode(os.path.basename(path)))}: "
-                 "this kind of file or link can only be sent in a tar")
+def excluded(name, is_dir):
+    """Whether a pattern given with -x matches name, which starts with the folder being sent."""
+    within = name.partition("/")[2]
+    for pattern in EXCLUDE:
+        if pattern.endswith("/") and not is_dir:
+            continue
+        pattern = pattern.removeprefix("./").rstrip("/")
+        # with a folder in it, it can begin at the folder being sent or inside it
+        names = (name, within) if "/" in pattern else (name.rpartition("/")[2],)
+        if any(fnmatch.fnmatch(n, pattern.removeprefix("/")) for n in names):
+            return True
+    return False
 
+
+@functools.cache
+def git_files(top):
+    """The paths in the folder top that git doesn't ignore, with the folders they are in."""
+    if not shutil.which("git"):
+        sys.exit("wh: --gitignore needs git")
+    res = subprocess.run(["git", "-C", top, "ls-files", "-z", "--cached", "--others",
+                          "--exclude-standard"], capture_output=True)
+    if res.returncode:
+        sys.exit(f"wh: git can't list the files in {top}:\n"
+                 + res.stderr.decode(errors="replace").strip())
+    kept = set()
+    for name in res.stdout.split(b"\0"):
+        path = os.path.normpath(os.path.join(top, os.fsdecode(name)))
+        if path != top and os.path.isdir(path) and not os.path.islink(path) \
+                and os.path.lexists(os.path.join(path, ".git")):
+            kept |= git_files(path)  # another repository in this one
+        while path != top and path not in kept:
+            kept.add(path)
+            path = os.path.dirname(path)
+    return kept
+
+
+def tree(src, onerror=None):
+    """os.walk(src), without what -x and --gitignore leave out."""
+    parent = os.path.dirname(src)
+
+    def keep(path, is_dir):
+        return not (excluded(os.path.relpath(path, parent).replace(os.sep, "/"), is_dir)
+                    or GITIGNORE and path not in git_files(src))
+
+    for folder, dirs, files in os.walk(src, onerror=onerror):
+        if EXCLUDE or GITIGNORE:
+            paths = [(n, os.path.join(folder, n)) for n in dirs]
+            dirs[:] = [n for n, path in paths if keep(path, not os.path.islink(path))]
+            files = [n for n in files if keep(os.path.join(folder, n), False)]
+        yield folder, dirs, files
+
+
+def everything(src):
+    """(path, name with folders) of src and all that is in it."""
     def fail(e):
         raise e
 
-    for src in sources:
-        parent = os.path.dirname(src)
-        yield from check(src, os.path.relpath(src, parent))
-        if not os.path.isdir(src):
-            continue
-        for folder, dirs, files in os.walk(src, onerror=fail):
+    parent = os.path.dirname(src)
+    yield src, os.path.relpath(src, parent)
+    if os.path.isdir(src):
+        for folder, dirs, files in tree(src, fail):
             for n in sorted(dirs + files):
                 path = os.path.join(folder, n)
-                yield from check(path, os.path.relpath(path, parent))
+                yield path, os.path.relpath(path, parent)
+
+
+def walk(sources):
+    """Everything in sources that a zip can have. Links are replaced by the file they point to,
+    because not every system has them."""
+    for src in sources:
+        for path, name in everything(src):
+            if os.path.isfile(path) or os.path.isdir(path) and not os.path.islink(path):
+                yield path, name.replace(os.sep, "/")
+            else:
+                warn(f"leaving out {safe_part(os.fsencode(os.path.basename(path)))}: "
+                     "this kind of file or link can only be sent in a tar")
 
 
 def write_zip(sources, out):
@@ -2378,15 +2437,24 @@ def write_tar(sources, out):
             gzip.GzipFile("", "wb", compresslevel=6, fileobj=f) as z, \
             tarfile.open(fileobj=z, mode="w|") as t:
         for src in sources:
-            t.add(src, os.path.basename(src), filter=show)
+            for path, name in everything(src):
+                t.add(path, name, recursive=False, filter=show)
 
 
 def pack(sources, target, password=None, as_zip=False):
     """Write a tar or zip of sources to target, piped through gpg if a password is given."""
     tar = ["tar", "--no-unquote",  # or a backslash in a name means something else
            "-czvf" if VERBOSE else "-czf", "-" if password else target]
-    for src in sources:  # --add-file also copes with names starting with "-"
-        tar += ["-C", os.path.dirname(src), "--add-file=" + os.path.basename(src)]
+    for i, src in enumerate(sources):
+        tar += ["-C", os.path.dirname(src)]
+        if GNU_TAR and not as_zip and (EXCLUDE or GITIGNORE):
+            # tar has its own rules for patterns, so it gets a list of what to pack instead
+            names = os.path.join(os.path.dirname(target), f".names{i}")
+            with open(names, "wb") as f:
+                f.writelines(os.fsencode(name) + b"\0" for _, name in everything(src))
+            tar += ["--null", "--verbatim-files-from", "--no-recursion", "-T", names]
+        else:  # --add-file also copes with names starting with "-"
+            tar.append("--add-file=" + os.path.basename(src))
 
     def write(out):  # out is a path or a pipe
         if as_zip or not GNU_TAR:
@@ -2478,7 +2546,7 @@ def describe(sources):
             items.append((name, human(os.path.getsize(src))))
             continue
         count = size = 0
-        for folder, _, files in os.walk(src):
+        for folder, _, files in tree(src):
             for f in files:
                 count += 1
                 try:
@@ -2522,6 +2590,11 @@ def main():
                     help="send the files as they are, without a tar or zip")
     ap.add_argument("-p", "--password", action="store_true",
                     help="encrypt the tar or zip with a password (you are prompted for it)")
+    ap.add_argument("-x", "--exclude", metavar="PATTERN", action="append", default=[],
+                    help="leave out files and folders with this name, like node_modules or "
+                         "'*.log'; can be repeated")
+    ap.add_argument("--gitignore", action="store_true",
+                    help="leave out what git ignores, and .git itself")
     ap.add_argument("-e", "--expire", choices=EXPIRE, help="link lifetime (server default if omitted)")
     ap.add_argument("-l", "--limit", type=int, choices=sorted(LIMITS), help="max downloads")
     ap.add_argument("-m", "--note", metavar="TEXT",
@@ -2546,8 +2619,8 @@ def main():
                     help=f"split anything over {human(MAX_CLOUD)} without asking; the recipient "
                          "then needs wh too")
     a = ap.parse_args()
-    global VERBOSE, ANIMATE
-    VERBOSE = a.verbose
+    global VERBOSE, ANIMATE, EXCLUDE, GITIGNORE
+    VERBOSE, EXCLUDE, GITIGNORE = a.verbose, a.exclude, a.gitignore
     ANIMATE = ANIMATE and not a.no_animation
 
     link = None
@@ -2560,8 +2633,10 @@ def main():
         ap.error("give one link on its own to receive")
     if (link or not a.paths) and (a.name is not None or a.password or a.expire
                                   or a.limit or a.split or a.zip or a.as_is
-                                  or a.copy_command or a.copy_url or a.note):
-        ap.error("-n, -z, -a, -p, -e, -l, -m, -c, -u and --split only apply when sending files or folders")
+                                  or a.copy_command or a.copy_url or a.note
+                                  or a.exclude or a.gitignore):
+        ap.error("-n, -z, -a, -p, -x, -e, -l, -m, -c, -u, --gitignore and --split only apply when "
+                 "sending files or folders")
     if a.dir is not None:
         if a.paths and not link:
             ap.error("-d only applies when receiving")
@@ -2612,6 +2687,13 @@ def main():
         a.paths = [m for p in a.paths
                    for m in (not os.path.exists(p) and sorted(glob.glob(p)) or [p])]
     sources = [] if piped else resolve_sources(a.paths)
+    if a.exclude or a.gitignore:
+        if not any(map(os.path.isdir, sources)):
+            ap.error("-x and --gitignore leave things out of folders, and there is none here")
+        if not all(pattern.strip("/") for pattern in a.exclude):
+            ap.error("-x needs the name of what to leave out")
+        if not any(True for _ in contents(sources)):
+            sys.exit("wh: that leaves no files to send")
     as_zip = a.zip or (a.name or "").lower().endswith(".zip")
     ext = ".zip" if as_zip else ".tar.gz"
     if piped:

@@ -74,6 +74,7 @@ wh photos/ -z                       # a zip instead, photos.zip
 wh *.jpg -a                         # separate files, no tar or zip
 wh photos/ -p                       # also encrypt the tar with a password
 wh photos/ -e 1h -l 5               # expire after 1 hour or 5 downloads
+wh project/ -x node_modules         # without some files or folders
 pg_dump shop | wh - -n shop.sql     # the output of a command, see below
 ```
 
@@ -83,6 +84,8 @@ pg_dump shop | wh - -n shop.sql     # the output of a command, see below
 | `-z`, `--zip` | Make a zip instead of a tar, for recipients who can't easily open tars |
 | `-a`, `--as-is` | Send the files as they are, without a tar or zip |
 | `-p`, `--password` | Encrypt the tar or zip with a password, which you are prompted for |
+| `-x`, `--exclude PATTERN` | [Leave out](#leaving-things-out) files and folders with this name |
+| `--gitignore` | Leave out `.git` and everything git ignores |
 | `-e`, `--expire` | Link lifetime: `1h`, `2h`, `6h`, `12h` or `24h` |
 | `-l`, `--limit` | Maximum downloads: `1`, `5`, `10`, `20`, `50` or `100` |
 | `--split` | Split anything over 5.5 GB [without asking](#files-over-55-gb) |
@@ -125,6 +128,21 @@ combined with a password or split.
 
 With `-z` and `-a`, links are replaced by the files they point to, and links to folders are
 left out.
+
+### Leaving things out
+
+```sh
+wh project/ -x node_modules -x '*.log'   # these names, at any depth
+wh project/ -x build/cache               # only this one
+wh project/ -x 'tmp/'                    # only folders
+wh project/ --gitignore                  # .git and everything git ignores
+```
+
+Put patterns with a `*` in quotes, so the shell leaves them alone. A pattern with a `/` in the
+middle is a path inside the folder you send, and there `*` also matches further folders.
+
+`--gitignore` needs `git`, and the folder has to be in a git repository. Files that git doesn't know
+yet are sent, unless they are ignored. Empty folders are left out.
 
 ### Piping data in
 
