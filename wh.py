@@ -3,7 +3,7 @@
 
 send:     wh <folder-or-file>... [-n NAME] [-z] [-a] [-p] [-e 1h|2h|6h|12h|24h]
              [-l 1|5|10|20|50|100] [-m NOTE] [-x PATTERN]... [--gitignore] [-c | -u]
-             [--split] [-v]
+             [--qr] [--split] [-v]
           <command> | wh - [-n NAME] [...]
 receive:  wh            (then paste the link)
           wh '<link>' [-d FOLDER] [--raw] [-v]
@@ -1029,6 +1029,124 @@ class Bar:
                     Screen.active.draw()
                 else:
                     Screen.active.log(self.line(end=True))
+
+
+# ---------- QR codes ----------
+
+# for versions 1 to 5 at the lowest error correction: how many bytes of data there are in all,
+# and how many for error correction. Larger ones are more work, and no link needs them
+QR_SIZES = [(19, 7), (34, 10), (55, 15), (80, 20), (108, 26)]
+QR_MASKS = [lambda y, x: (y + x) % 2, lambda y, x: y % 2, lambda y, x: x % 3,
+            lambda y, x: (y + x) % 3, lambda y, x: (y // 2 + x // 3) % 2,
+            lambda y, x: y * x % 2 + y * x % 3, lambda y, x: (y * x % 2 + y * x % 3) % 2,
+            lambda y, x: ((y + x) % 2 + y * x % 3) % 2]
+
+
+def qr_correction(data, n):
+    """n Reed-Solomon bytes for data."""
+    def times(a, b):
+        out = 0
+        while b:
+            out ^= a * (b & 1)
+            a, b = a << 1 ^ (a >> 7) * 0x11D, b >> 1
+        return out
+
+    generator, root = [1], 1
+    for _ in range(n):
+        generator = [a ^ times(b, root) for a, b in zip(generator + [0], [0] + generator)]
+        root = times(root, 2)
+    rest = [0] * n
+    for byte in data:
+        factor = byte ^ rest[0]
+        rest = [a ^ times(b, factor) for a, b in zip(rest[1:] + [0], generator[1:])]
+    return bytes(rest)
+
+
+def qr_penalty(rows):
+    """How hard a code is to scan, by the rules of the standard."""
+    size, total = len(rows), 0
+    for lines in (rows, list(zip(*rows))):
+        for line in lines:
+            text = "".join("1" if dark else "0" for dark in line)
+            total += sum(len(m[0]) - 2 for m in re.finditer("0{5,}|1{5,}", text))
+            total += 40 * len(re.findall("(?=10111010000|00001011101)", text))
+    total += 3 * sum(rows[y][x] == rows[y][x + 1] == rows[y + 1][x] == rows[y + 1][x + 1]
+                     for y in range(size - 1) for x in range(size - 1))
+    dark = sum(map(sum, rows)) / size ** 2
+    return total + 10 * int(abs(dark - 0.5) * 20)
+
+
+def qr_code(text):
+    """The rows of a QR code for text, a list of booleans each. True is dark."""
+    data = text.encode()
+    version = next(v for v, (n, _) in enumerate(QR_SIZES, 1) if len(data) + 2 <= n)
+    room, correction = QR_SIZES[version - 1]
+    size = 17 + 4 * version
+    # 4 says that these are bytes, then come their number, they themselves, and four zeros
+    full = (4 << 8 | len(data)).to_bytes(2, "big") + data + b"\0"
+    full = (int.from_bytes(full, "big") << 4 & (1 << 8 * len(full)) - 1).to_bytes(len(full), "big")
+    full = (full + b"\xec\x11" * room)[:room]
+    full += qr_correction(full, correction)
+    grid = {}  # the fixed parts, by (row, column)
+
+    def square(top, left, n, dark):
+        """Rings around the middle, dark where the distance to it is in dark."""
+        for y in range(n):
+            for x in range(n):
+                if 0 <= top + y < size and 0 <= left + x < size:
+                    grid[top + y, left + x] = max(abs(y - n // 2), abs(x - n // 2)) in dark
+
+    for i in range(size):
+        grid[6, i] = grid[i, 6] = i % 2 == 0
+    for top, left in (-1, -1), (-1, size - 8), (size - 8, -1):
+        square(top, left, 9, (0, 1, 3))
+    if version > 1:
+        square(size - 9, size - 9, 5, (0, 2))
+
+    def add_format(mask):
+        bits = value = 1 << 3 | mask  # 1 is the lowest error correction
+        for _ in range(10):
+            value = value << 1 ^ (value >> 9) * 0x537
+        bits = (bits << 10 | value) ^ 0x5412
+        for i in range(15):
+            dark = bool(bits >> i & 1)
+            grid[i if i < 6 else i + 1 if i < 8 else size - 15 + i, 8] = dark
+            grid[8, size - 1 - i if i < 8 else 7 if i == 8 else 14 - i] = dark
+        grid[size - 8, 8] = True
+
+    add_format(0)  # so these places are taken
+    places = [(y, x)  # two columns at a time, up and down by turns, from the right
+              for n, right in enumerate([*range(size - 1, 6, -2), 5, 3, 1])
+              for y in (range(size) if n % 2 else range(size - 1, -1, -1))
+              for x in (right, right - 1) if (y, x) not in grid]
+    bits = [byte >> i & 1 for byte in full for i in range(7, -1, -1)]
+    bits += [0] * (len(places) - len(bits))
+    best = None
+    for mask, light in enumerate(QR_MASKS):
+        add_format(mask)
+        filled = {**grid, **{(y, x): bool(bit) != (not light(y, x))
+                             for (y, x), bit in zip(places, bits)}}
+        rows = [[filled[y, x] for x in range(size)] for y in range(size)]
+        if best is None or qr_penalty(rows) < qr_penalty(best):
+            best = rows
+    return best
+
+
+def show_qr(text):
+    """Draw a QR code, two rows on each line."""
+    rows = qr_code(text)
+    side = len(rows) + 4
+    rows = [[False] * side] * 2 + [[False] * 2 + row + [False] * 2 for row in rows] \
+        + [[False] * side] * 3
+    if TERMINAL and (columns() < side + 2 or Screen.size().lines < side // 2 + 3):
+        warn("the window is too small for the QR code")
+        return
+    log()
+    for top, bottom in zip(rows[::2], rows[1::2]):
+        # light is what is drawn, so without colours it is right on a dark background
+        line = "".join(" ▄▀█"[2 * (not a) + (not b)] for a, b in zip(top, bottom))
+        log("  " + (f"\033[38;5;231;48;5;16m{line}\033[0m" if COLOR else line))
+    log()
 
 
 def run_tar(cmd, out=None):
@@ -2604,6 +2722,7 @@ def main():
                          help="copy the wh command for the recipient as soon as it is there")
     copying.add_argument("-u", "--copy-url", action="store_true",
                          help="copy the link as soon as it is there")
+    ap.add_argument("--qr", action="store_true", help="show the link as a QR code")
     ap.add_argument("--no-animation", action="store_true", help="only show the progress bar")
     ap.add_argument("-d", "--dir", metavar="FOLDER",
                     help="when receiving, the folder to save into (default: the current one); "
@@ -2634,9 +2753,9 @@ def main():
     if (link or not a.paths) and (a.name is not None or a.password or a.expire
                                   or a.limit or a.split or a.zip or a.as_is
                                   or a.copy_command or a.copy_url or a.note
-                                  or a.exclude or a.gitignore):
-        ap.error("-n, -z, -a, -p, -x, -e, -l, -m, -c, -u, --gitignore and --split only apply when "
-                 "sending files or folders")
+                                  or a.exclude or a.gitignore or a.qr):
+        ap.error("-n, -z, -a, -p, -x, -e, -l, -m, -c, -u, --gitignore, --qr and --split only apply "
+                 "when sending files or folders")
     if a.dir is not None:
         if a.paths and not link:
             ap.error("-d only applies when receiving")
@@ -2711,7 +2830,7 @@ def main():
         start, rest = take_stdin()
         name = name or time.strftime("wormhole-%Y%m%d-%H%M%S") + (".txt" if is_text(start) else "")
         piped_name = safe_part(os.fsencode(name))
-    Screen.start(room=25 + len(note_rows(note)))
+    Screen.start(room=25 + len(note_rows(note)) + (20 if a.qr else 0))
     password = ask_password() if a.password else None
     sent_note = note
     if password:
@@ -2778,6 +2897,8 @@ def main():
             if password:
                 rows.append(("Password", "yes, send it separately from the link"))
             box("Your link", rows, url, GREEN, command)
+            if a.qr:
+                show_qr(url)
             if not (sys.stdout.isatty() and sys.stderr.isatty()):
                 print(url, flush=True)  # for scripts; on a terminal the box has it
 
@@ -2795,11 +2916,16 @@ def main():
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if not split:
                 step("you can share it now, but keep this running until the upload is done")
-                if clipboard_command() and Screen.active and Screen.active.keys.thread:
-                    Screen.active.keys.actions = {"c": lambda: copy(command, "command"),
-                                                  "l": lambda: copy(url, "link")}
-                    log(f"  press {style('c', BOLD, CYAN)} to copy the command, or "
-                        f"{style('l', BOLD, CYAN)} for the link")
+                if Screen.active and Screen.active.keys.thread:
+                    actions = {"q": lambda: show_qr(url)}
+                    hint = f"{style('q', BOLD, CYAN)} for a QR code"
+                    if clipboard_command():
+                        actions |= {"c": lambda: copy(command, "command"),
+                                    "l": lambda: copy(url, "link")}
+                        hint = (f"{style('c', BOLD, CYAN)} to copy the command, "
+                                f"{style('l', BOLD, CYAN)} for the link, or {hint}")
+                    Screen.active.keys.actions = actions
+                    log(f"  press {hint}")
 
         options = {"lifetime": EXPIRE.get(a.expire), "max_downloads": a.limit, "on_ready": share,
                    "note": sent_note}

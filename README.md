@@ -92,6 +92,7 @@ pg_dump shop | wh - -n shop.sql     # the output of a command, see below
 | `-m`, `--note TEXT` | Add a [note](#notes) for the recipient |
 | `-c`, `--copy-command` | Copy the `wh` command for the recipient as soon as it appears |
 | `-u`, `--copy-url` | Copy the link as soon as it appears |
+| `--qr` | Show the link as a QR code, for example to open it on a phone |
 | `--no-animation` | Show only the progress bar; also works when receiving, or set `WH_NO_ANIMATION` |
 | `-v`, `--verbose` | Show requests, commands, each file as it is packed or unpacked, and other details; also works when receiving |
 
@@ -107,10 +108,10 @@ link comes at the end.)
 
 Nothing is copied to your clipboard unless you ask. While it uploads, press `c` to copy the `wh`
 command for the recipient, or `l` to copy the link. To have that done for you, add `-c` for the
-command or `-u` for the link.
+command or `-u` for the link. Press `q`, or add `--qr`, to show the link as a QR code.
 
 In a script, `link=$(wh report.pdf)` gives you just the link, and so does a pipe, as in
-`wh report.pdf | qrencode -t utf8`. Set `NO_COLOR` to turn off colours.
+`wh report.pdf | tee link.txt`. Set `NO_COLOR` to turn off colours.
 
 Recipients can use `wh` or open the link in a browser. If you used `-p` and they don't have
 `wh`, they unpack the download with:
