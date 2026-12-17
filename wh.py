@@ -11,13 +11,14 @@ needs:    python-cryptography (pacman -S python-cryptography, or pip install cry
 
 Sending tars folders (a single file goes as is), uploads, prints the share link and copies
 it to the clipboard. -z makes a zip instead of a tar, and -a sends the files as they are,
-without packing them into anything. With -p the tar or zip is also encrypted with a password (gpg, AES-256), so the link alone is not
-enough to open it.
+without packing them into anything. With -p the tar or zip is also encrypted with a password
+(gpg, AES-256), so the link alone is not enough to open it.
 
 The link works as soon as the upload starts: whoever opens it waits until it is complete.
 
-Receiving saves into the current folder, or the one given with -d. Tars and zips are unpacked and gpg files decrypted,
-asking for the password, whether or not they were made with this script. Nothing is overwritten.
+Receiving saves into the current folder, or the one given with -d. Tars and zips are unpacked
+and gpg files decrypted, asking for the password, whether or not they were made with this
+script. Nothing is overwritten.
 
 Wormhole stores at most 5.5 GB per link. Anything bigger is split, after asking, into
 several uploads plus a small index that lists them; the link to the index is the one to
@@ -40,6 +41,7 @@ import getpass
 import glob
 import gzip
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -169,7 +171,7 @@ def detail_path(name):
 
 def human(n):
     return (f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{n / 1e6:.1f} MB" if n >= 1e5
-            else f"{n / 1e3:.1f} KB" if n >= 1e3 else f"{n} bytes")
+            else f"{n / 1e3:.1f} KB" if n >= 1e3 else plural(n, "byte"))
 
 
 def plural(n, word):
@@ -192,8 +194,18 @@ def columns():
 
 def cells(text):
     """How many columns text takes up in a terminal."""
-    return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF"
-               else 1 for c in text)
+    total = last = 0
+    for c in text:
+        if c == "\ufe0f":  # shows the character before it as an emoji, which is wide
+            width = 1 if last == 1 else 0
+        elif unicodedata.category(c) in ("Mn", "Me", "Cf") or last == 2 and "🏻" <= c <= "🏿":
+            width = 0  # drawn onto the character before it, like an accent or skin tone
+        elif "\u1160" <= c <= "\u11ff":
+            width = 0  # the rest of a Korean syllable, which macOS takes apart in file names
+        else:
+            width = last = 2 if unicodedata.east_asian_width(c) in "WF" else 1
+        total += width
+    return total
 
 
 def shorten(text, width):
@@ -308,7 +320,7 @@ class Wormhole:
                     row += f"\033[0;{code}m"
                     last = code
                 row += char
-            rows.append(row + ("\033[0m" if last else ""))
+            rows.append(row.rstrip() + ("\033[0m" if last else ""))
         return rows
 
 
@@ -323,6 +335,9 @@ class Screen:
         self.keys, self.stop, self.began = Keys(), threading.Event(), time.monotonic()
         self.since = None  # when the transfer began
         self.asking = None  # the question on the last line, with what has been typed
+        self.shown, self.last = [], ""  # the animation and last line as they were last drawn
+        self.squeezed = False  # whether the window has been too small since the last drawing
+        self.front = self.foreground()  # False if what is on the screen isn't ours any more
 
     @classmethod
     def start(cls, outward=False, room=25):
@@ -339,9 +354,11 @@ class Screen:
                         if size.columns > Wormhole.width_for(height):
                             self.wormhole = Wormhole(height, outward)
                         break
-            if self.wormhole:
-                self.write("\033[?25l" + "".join(f"{row}\n" for row in self.picture()))
+            if self.front:
+                self.repaint()
             cls.active = self
+        cls.handle_signals({"SIGTSTP": self.suspend, "SIGCONT": self.resumed,
+                            "SIGWINCH": self.resized})
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
 
@@ -351,17 +368,63 @@ class Screen:
         self = cls.active
         if not self:
             return
+        cls.handle_signals(dict.fromkeys(("SIGTSTP", "SIGCONT", "SIGWINCH"), signal.SIG_DFL))
         self.stop.set()
         self.keys.close()
         self.thread.join(1)
         with OUTPUT:
-            if erase:
+            if erase and self.front:
                 self.erase()
             elif self.wormhole:
                 self.since = None  # without files halfway
                 self.draw()
             self.write("\033[?25h")
             cls.active = None
+
+    @staticmethod
+    def handle_signals(handlers):
+        for name, handler in handlers.items():
+            # not on Windows, and left alone if whoever started wh wants it ignored
+            if hasattr(signal, name) and signal.getsignal(getattr(signal, name)) != signal.SIG_IGN:
+                signal.signal(getattr(signal, name), handler)
+
+    @staticmethod
+    def foreground():
+        """Whether the terminal is wh's to draw on, instead of the shell's after "wh file &"."""
+        try:
+            return WINDOWS or os.tcgetpgrp(sys.stderr.fileno()) == os.getpgrp()
+        except (OSError, ValueError):
+            return True  # not the terminal wh was started from, so without a shell
+
+    def suspend(self, *_):
+        """Ctrl-Z: leave the terminal as the shell expects it, and then stop."""
+        with OUTPUT:
+            if self.front:
+                self.clear_last()
+                self.write("\033[?25h")
+            self.keys.ordinary()
+            signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+            signal.raise_signal(signal.SIGTSTP)
+            signal.signal(signal.SIGTSTP, self.suspend)  # from here on it has been continued
+            self.front = False
+
+    def resumed(self, *_):
+        self.front = False
+
+    def resized(self, *_):
+        # it may have been made larger again by the next drawing, but by then the top of the
+        # animation has scrolled off
+        if self.wormhole and not self.fits(self.lines):
+            self.squeezed = True
+
+    def repaint(self):
+        """Draw everything again below whatever else is on the screen by now."""
+        if self.wormhole and not self.fits(self.lines):
+            self.wormhole = None
+        if self.wormhole:
+            self.shown = self.picture()
+            self.write("\033[?25l" + "".join(f"{row}\n" for row in self.shown + self.lines))
+        self.front, self.squeezed, self.last = True, False, ""
 
     @classmethod
     @contextlib.contextmanager
@@ -396,6 +459,8 @@ class Screen:
                 try:
                     char = self.keys.typed.get(timeout=0.2)  # so Ctrl-C also works on Windows
                 except queue.Empty:
+                    if not self.keys.thread.is_alive():
+                        raise EOFError
                     continue
                 if char in ("\r", "\n"):
                     return typed
@@ -427,8 +492,9 @@ class Screen:
         try:
             sys.stderr.write(text)
             sys.stderr.flush()
-        except OSError:
-            pass  # the terminal was closed, cleaning up still has to go on
+        except (OSError, RuntimeError):
+            pass  # the terminal was closed, and cleaning up still has to go on. Or it is
+            # Ctrl-Z in the middle of another write, which Python doesn't allow
 
     def height(self, lines):
         """How many rows lines take up, as long ones continue on the next."""
@@ -446,44 +512,71 @@ class Screen:
         return size.columns > self.wormhole.width \
             and self.wormhole.height + 2 + self.height(lines) < size.lines
 
+    def clear_last(self):
+        """Clear the last line. It takes up several rows if the window was made narrower."""
+        up = self.height([self.last]) - 1
+        self.write((f"\033[{up}A" if up else "") + "\r\033[J")
+        self.last = ""
+
     def erase(self):
         """Take the animation away and move the rest up."""
-        if self.wormhole:
-            up = self.wormhole.height + 1 + self.height(self.lines)
-            self.write(f"\r\033[{up}A\033[J" + "".join(f"{line}\n" for line in self.lines))
-            self.wormhole = None
-        else:
-            self.write("\r\033[K")
+        self.clear_last()
+        if not self.wormhole:
+            return
+        rows, lines = self.height(self.shown), self.lines
+        up = rows + self.height(lines)
+        # what has scrolled off the top can't be changed, so it shouldn't be repeated either
+        gone = up - (self.size().lines - 1) - rows
+        while gone > 0 and lines:
+            gone, lines = gone - self.height(lines[:1]), lines[1:]
+        self.write(f"\033[{up}A\033[J" + "".join(f"{line}\n" for line in lines))
+        self.wormhole = None
 
     def log(self, text):
         """Add lines between the animation and the bar."""
         lines = text.split("\n")
-        if self.wormhole:
-            if not self.fits(self.lines + lines):
-                self.erase()  # what scrolls off the screen can't be redrawn
+        if not self.foreground():
             self.lines += lines
-        self.write("\r\033[K" + "".join(f"{line}\n" for line in lines))
+            self.front = False
+            self.write("".join(f"{line}\n" for line in lines))
+            return
+        if not self.front:
+            self.repaint()
+        self.clear_last()
+        if self.wormhole and (self.squeezed or not self.fits(self.lines + lines)):
+            self.erase()  # what scrolls off the screen can't be redrawn
+        self.lines += lines
+        self.write("".join(f"{line}\n" for line in lines))
         self.draw()
 
     def draw(self):
-        out = ""
-        if self.wormhole and not self.fits(self.lines):
+        if not self.foreground():
+            self.front = False
+            return
+        if not self.front:
+            self.keys.unbuffered()
+            self.repaint()
+        if self.wormhole and (self.squeezed or not self.fits(self.lines)):
             self.erase()  # the window was made smaller
+        up = self.height([self.last]) - 1
+        out = f"\033[{up}A\r\033[J" if up else "\r"
         if self.wormhole:
             below = self.height(self.lines)
-            up = self.wormhole.height + 1 + below
-            out = f"\r\033[{up}A" + "".join(f"{row}\033[K\n" for row in self.picture())
+            up = self.height(self.shown) + below
+            self.shown = self.picture()
+            out += f"\033[{up}A" + "".join(f"{row}\033[K\n" for row in self.shown)
             out += f"\033[{below}B" if below else ""
         bar = self.bar.line() if self.bar and self.bar.visible() else ""
         if self.asking is not None:
             bar, width = self.asking, self.size().columns
             while cells(bar) >= width > 1:  # show the end of a long answer
                 bar = bar[1:]
-            bar += "\033[?25h"
-        elif self.wormhole:
-            bar += "\033[?25l"
+            cursor = "\033[?25h"
+        else:
+            cursor = "\033[?25l" if self.wormhole else ""
+        self.last = bar
         # 2026 makes terminals that know it show the whole change at once
-        self.write(f"\033[?2026h{out}\r\033[K{bar}\033[?2026l")
+        self.write(f"\033[?2026h{out}\033[J{bar}{cursor}\033[?2026l")
 
     def run(self):
         while not self.stop.wait(0.07 if self.wormhole else 0.2):
@@ -523,12 +616,15 @@ class Bar:
             return f"  {self.verb}  {int(took) // 60}:{int(took) % 60:02d}"
         share = min(self.count / self.total, 1)
         speed = self.count / took
-        info = f" {share * 100:3.0f}%  {human(self.count)} of {human(self.total)}"
+        info = [f" {share * 100:3.0f}%", f"  {human(self.count)} of {human(self.total)}"]
         if end:
-            info += f"  in {took:.0f}s" if took >= 1 else ""
+            info += [f"  in {took:.0f}s"] if took >= 1 else []
         elif self.count and took > 1:
             left = round((self.total - self.count) / speed)
-            info += f"  {human(int(speed))}/s  {left // 60}:{left % 60:02d} left"
+            info += [f"  {human(int(speed))}/s", f"  {left // 60}:{left % 60:02d} left"]
+        while len(info) > 1 and len(self.verb) + len("".join(info)) + 4 > columns():
+            info.pop()  # it has to fit on one line, or it can't be redrawn
+        info = "".join(info)
         size = min(30, columns() - len(self.verb) - len(info) - 4)
         full = round(size * share)
         bar = style("━" * full, GREEN) + style("━" * (size - full), DIM) if size >= 5 else ""
@@ -547,10 +643,12 @@ class Bar:
 def run_tar(cmd, out=None):
     """Run tar, with what it has to say kept out of the animation. True if it worked."""
     # -v lists the files on stdout, or on stderr if the tar itself goes to stdout
-    res = subprocess.run(cmd, stdout=out or sys.stderr, stderr=None if VERBOSE else subprocess.PIPE)
-    if res.stderr:
-        log(res.stderr.decode(errors="replace").rstrip())
-    return res.returncode == 0
+    with subprocess.Popen(cmd, stdout=out or subprocess.PIPE,
+                          stderr=subprocess.PIPE if out else subprocess.STDOUT) as tar:
+        for line in tar.stderr if out else tar.stdout:
+            text = line.decode(errors="replace").rstrip()
+            (detail if VERBOSE and not text.startswith("tar: ") else log)(text)
+    return tar.returncode == 0
 
 
 class Keys:
@@ -571,13 +669,31 @@ class Keys:
                 return
             if not WINDOWS:
                 import termios
-                import tty
                 self.saved = termios.tcgetattr(sys.stdin)
-                tty.setcbreak(sys.stdin, termios.TCSADRAIN)  # no Enter needed, Ctrl-C still works
+                self.unbuffered()
         except (OSError, ValueError, ImportError):
             return
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
+
+    def unbuffered(self):
+        """Get keys without Enter. Ctrl-C still works."""
+        if self.saved:
+            import termios
+            import tty
+            with contextlib.suppress(OSError, termios.error):
+                tty.setcbreak(sys.stdin, termios.TCSADRAIN)
+                mode = termios.tcgetattr(sys.stdin)
+                mode[3] |= termios.NOFLSH  # or Ctrl-C throws away the rest of a drawing
+                termios.tcsetattr(sys.stdin, termios.TCSADRAIN, mode)
+
+    def ordinary(self):
+        """Put the terminal back as it was, unless the shell has it now."""
+        if self.saved:
+            import termios
+            with contextlib.suppress(OSError, termios.error):
+                if self.foreground():
+                    termios.tcsetattr(sys.stdin, termios.TCSADRAIN, self.saved)
 
     def read(self):
         """The keys pressed in the next moment, or None if the terminal is gone."""
@@ -622,11 +738,7 @@ class Keys:
         self.stop.set()
         if self.thread:
             self.thread.join(1)
-        if self.saved:
-            import termios
-            with contextlib.suppress(OSError, termios.error):
-                if self.foreground():
-                    termios.tcsetattr(sys.stdin, termios.TCSADRAIN, self.saved)
+        self.ordinary()
 
 
 def b64(b: bytes) -> str:
@@ -690,6 +802,8 @@ def ece_stream(path: str, master: bytes, salt: bytes, start=0, size=None):
             pad = b"\x01" if nxt else b"\x02"  # 1 = more records follow, 2 = last
             yield aes.encrypt(nonce(seq), cur + pad, None)
             cur, seq = nxt, seq + 1
+        if left:
+            sys.exit("wh: file changed during upload, aborting")
 
 
 def ece_decrypt(read, enc_len: int, master: bytes, out):
@@ -801,10 +915,23 @@ def round_size_mb(n):
 # ---------- HTTP ----------
 
 class RequestFailed(SystemExit):
-    """Ends the program with a message unless something catches it to try again."""
+    """Ends the program with a message unless something catches it to try again. status is the
+    HTTP status code, or None if there was no proper answer."""
+
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+    def temporary(self):
+        return self.status is None or self.status in (408, 429) or self.status >= 500
 
 
-def request(url, method="GET", body=None, headers=None, raw=False, retries=3,
+def pause(attempt):
+    """Wait a moment after a failed attempt, longer each time."""
+    time.sleep(0.5 * 2 ** (attempt - 1))
+
+
+def request(url, method="GET", body=None, headers=None, raw=False, retries=5,
             errors=None):
     """errors maps HTTP status codes to friendlier messages."""
     hdrs = {"User-Agent": UA, **(headers or {})}
@@ -821,17 +948,34 @@ def request(url, method="GET", body=None, headers=None, raw=False, retries=3,
                 detail(f"{method} {url} -> {r.status}, {time.monotonic() - began:.2f}s")
                 return json.loads(out) if out and not raw else out
         except urllib.error.HTTPError as e:
-            msg = e.read().decode(errors="replace")[:300]
+            try:
+                msg = e.read().decode(errors="replace")[:300]
+            except (OSError, http.client.HTTPException):
+                msg = ""
             detail(f"{method} {url} -> {e.code} {msg}")
             if e.code in (errors or {}):
-                raise RequestFailed(f"wh: {errors[e.code]}")
-            if e.code < 500 or attempt == retries:
-                raise RequestFailed(f"wh: {method} {url} -> HTTP {e.code}: {msg}")
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+                raise RequestFailed(f"wh: {errors[e.code]}", e.code)
+            failed = RequestFailed(f"wh: {method} {url} -> HTTP {e.code}: {msg}", e.code)
+        except (OSError, http.client.HTTPException) as e:  # also if it breaks off halfway
             detail(f"{method} {url} failed: {e}")
-            if attempt == retries:
-                raise RequestFailed(f"wh: {method} {url} failed: {e}")
-        time.sleep(0.5 * 2 ** (attempt - 1))
+            failed = RequestFailed(f"wh: {method} {url} failed: {e}")
+        except ValueError:  # often the login page of a public Wi-Fi network
+            raise RequestFailed(f"wh: {method} {url} gave an unexpected answer. Does this "
+                                "network need you to log in first?")
+        if attempt == retries or not failed.temporary():
+            raise failed
+        pause(attempt)
+
+
+@contextlib.contextmanager
+def workers():
+    """Threads for requests. If something goes wrong they aren't waited for, because that can
+    take minutes on a bad connection."""
+    pool = ThreadPoolExecutor(PARALLEL)
+    try:
+        yield pool
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def too_big(enc_len):
@@ -891,7 +1035,7 @@ def upload(path, name, lifetime=None, max_downloads=None, start=0, size=None, on
 
     room_req = {"readerToken": b64(hkdf(master, room_salt, b"authentication", 16)),
                 "salt": b64(room_salt)}
-    room = request(f"{API}/room", "POST", room_req)
+    room = request(f"{API}/room", "POST", room_req, retries=3)  # if offline, say so soon
     rid = room["id"]
     auth = {"Authorization": "Bearer sync-v1 " + b64(base64.b64decode(room["writerToken"]))}
 
@@ -913,7 +1057,7 @@ def upload(path, name, lifetime=None, max_downloads=None, start=0, size=None, on
                     "Origin": SITE, "Referer": SITE + "/"})
         if on_ready:
             expires = (time.time() + lifetime if lifetime
-                       else room.get("expiresAtTimestampMs", 0) / 1000)
+                       else (room.get("expiresAtTimestampMs") or 0) / 1000)
             on_ready(link, {"expires": expires,
                             "downloads": max_downloads or room.get("maxDownloads")})
 
@@ -927,29 +1071,37 @@ def upload(path, name, lifetime=None, max_downloads=None, start=0, size=None, on
         def put(i, data):
             if hashlib.sha1(data).digest() != hashes[i]:
                 sys.exit("wh: file changed during upload, aborting")
-            tok = tokens[i]
-            request(tok["uploadUrl"], "POST", data, raw=True, headers={
-                "Authorization": tok["authorizationToken"],
-                "X-Bz-File-Name": f"{rid}/{i}",
-                "X-Bz-Content-Sha1": hashes[i].hex(),
-                "Content-Type": "application/octet-stream",
-            })
+            for attempt in range(1, 8):
+                tok = tokens[i]
+                try:
+                    request(tok["uploadUrl"], "POST", data, raw=True, retries=1, headers={
+                        "Authorization": tok["authorizationToken"],
+                        "X-Bz-File-Name": f"{rid}/{i}",
+                        "X-Bz-Content-Sha1": hashes[i].hex(),
+                        "Content-Type": "application/octet-stream",
+                    })
+                    break
+                except RequestFailed as e:
+                    if attempt == 7 or not (e.temporary() or e.status == 401):
+                        raise
+                pause(attempt)
+                # B2 wants a new address after a failure, the old one may be busy or expired
+                with contextlib.suppress(RequestFailed):
+                    tokens[i] = request(f"{API}/room/{rid}/b2/auth-upload", "POST",
+                                        {"numTokens": 1}, headers=auth, retries=1)[0]
             bar.add(len(data))
 
-        with Bar("uploading", enc_len, files=True) as bar, ThreadPoolExecutor(PARALLEL) as pool:
+        with Bar("uploading", enc_len, files=True) as bar, workers() as pool:
             batch = []
-            try:
-                for i, p in enumerate(pieces(encrypted(), plen)):
-                    batch.append(pool.submit(put, i, p))
-                    if len(batch) >= PARALLEL * 2:  # keep memory bounded
-                        result(batch.pop(0))
-                for f in batch:
-                    result(f)
-            except BaseException:
-                pool.shutdown(wait=False, cancel_futures=True)
-                raise
+            for i, p in enumerate(pieces(encrypted(), plen)):
+                batch.append(pool.submit(put, i, p))
+                if len(batch) >= PARALLEL * 2:  # keep memory bounded
+                    result(batch.pop(0))
+            for f in batch:
+                result(f)
 
-        request(f"{API}/room/{rid}/b2/finish-upload", "POST", {"success": True}, headers=auth)
+        request(f"{API}/room/{rid}/b2/finish-upload", "POST", {"success": True}, headers=auth,
+                retries=7)
     except BaseException:
         # or anyone who already has the link would wait for the rest until it expires
         warn("upload stopped, removing the link…")
@@ -1244,12 +1396,15 @@ def note_rows(note):
     return [("" if i else "Note", row) for i, row in enumerate(rows)]
 
 
+USED_UP = "that link has expired or reached its download limit"
+
+
 def open_room(rid, master):
     """Wait until the upload is complete, then return (auth headers, torrent, room)."""
     errors = {403: "the key in that link is wrong, check that you copied all of it",
-              404: "no such link, check that you copied all of it",
-              410: "that link has expired or reached its download limit"}
-    salt = base64.b64decode(request(f"{API}/room/{rid}/salt", errors=errors)["salt"])
+              404: "no such link, check that you copied all of it", 410: USED_UP}
+    salt = base64.b64decode(request(f"{API}/room/{rid}/salt", retries=3,
+                                    errors=errors)["salt"])
     auth = {"Authorization": "Bearer sync-v1 " + b64(hkdf(master, salt, b"authentication", 16))}
     waiting = False
     with contextlib.ExitStack() as animation:
@@ -1310,14 +1465,17 @@ def download(rid, master, folder, into=None, raw=False, passwords=None):
             rows.append(("Downloads", f"{max(left - 1, 0)} left after this one"))
         box("Receiving", rows, room_link(rid, master))
     detail(f"{plural(count, 'piece')} of up to {human(plen)}")
-    b2 = request(f"{API}/room/{rid}/b2/auth-download", "POST", headers=auth)
+    b2 = request(f"{API}/room/{rid}/b2/auth-download", "POST", headers=auth,
+                 errors={410: USED_UP})
 
     def get(i):
-        data = request(f"{b2['downloadUrl']}/file/{BUCKET}/{rid}/{i}", raw=True, retries=7,
-                       headers={"Authorization": b2["authorizationToken"]})
-        if hashlib.sha1(data).digest() != hashes[i * 20:i * 20 + 20]:
-            raise ValueError(f"piece {i} is damaged")
-        return data
+        for _ in range(3):
+            data = request(f"{b2['downloadUrl']}/file/{BUCKET}/{rid}/{i}", raw=True, retries=7,
+                           headers={"Authorization": b2["authorizationToken"]})
+            if hashlib.sha1(data).digest() == hashes[i * 20:i * 20 + 20]:
+                return data
+            detail(f"piece {i} is damaged")
+        raise ValueError(f"piece {i} is damaged")
 
     buf, batch, following = bytearray(), [], 0
 
@@ -1336,18 +1494,16 @@ def download(rid, master, folder, into=None, raw=False, passwords=None):
         del buf[:n]
         return out
 
-    with Bar("downloading", total, files=True) as bar, ThreadPoolExecutor(PARALLEL) as pool:
-        try:
-            if into:
-                ece_decrypt(read, total, master, into)
-                return
-            for parts, n in files:
-                path = os.path.join(folder, *parts)
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                with open(path, "xb") as out:
-                    ece_decrypt(read, n, master, out)
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
+    with Bar("downloading", total, files=True) as bar, workers() as pool:
+        if into:
+            ece_decrypt(read, total, master, into)
+            return
+        for parts, n in files:
+            within = os.path.join(folder, *parts[:-1])
+            os.makedirs(within, exist_ok=True)
+            # several files can have the same name, or get it by leaving out odd characters
+            with open(os.path.join(within, free_name(parts[-1], within)), "xb") as out:
+                ece_decrypt(read, n, master, out)
     if note.sent and len(files) > 1 and not raw:
         path = os.path.join(folder, *files[0][0])
         if os.path.getsize(path) < 6000:
@@ -1520,6 +1676,8 @@ def unpack(path, tmp, passwords):
         if unpacked:
             return [os.path.join(folder, n) for n in sorted(os.listdir(folder))]
         warn("not unpacked, keeping the zip")
+    elif TAR_NAME.search(path) or path.lower().endswith(".zip"):
+        warn(f"{os.path.basename(path)} can't be unpacked, keeping it as it is")
     return [path]
 
 
@@ -1720,7 +1878,8 @@ def write_zip(sources, out):
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as z:
         for path, name in walk(sources):
             detail_path(name)
-            z.write(path, name)
+            # zips only have Unicode names, so bytes that aren't become %FF and so on
+            z.write(path, re.sub("[\udc80-\udcff]", lambda m: f"%{ord(m[0]) - 0xDC00:02X}", name))
 
 
 def write_tar(sources, out):
@@ -1738,7 +1897,8 @@ def write_tar(sources, out):
 
 def pack(sources, target, password=None, as_zip=False):
     """Write a tar or zip of sources to target, piped through gpg if a password is given."""
-    tar = ["tar", "-czvf" if VERBOSE else "-czf", "-" if password else target]
+    tar = ["tar", "--no-unquote",  # or a backslash in a name means something else
+           "-czvf" if VERBOSE else "-czf", "-" if password else target]
     for src in sources:  # --add-file also copes with names starting with "-"
         tar += ["-C", os.path.dirname(src), "--add-file=" + os.path.basename(src)]
 
@@ -1761,7 +1921,7 @@ def pack(sources, target, password=None, as_zip=False):
     # piped straight into gpg, so the unencrypted archive is never written to disk
     gpg = subprocess.Popen(
         ["gpg", "--quiet", "--yes", *GPG_PASSWORD, "--output", target, *GPG_ENCRYPT],
-        stdin=subprocess.PIPE, stderr=None if VERBOSE else subprocess.PIPE)
+        stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     packed = False
     try:
         gpg.stdin.write(password.encode() + b"\n")
@@ -1770,7 +1930,7 @@ def pack(sources, target, password=None, as_zip=False):
         gpg.stdin.close()
     except OSError:
         packed = False  # gpg stopped early
-    said = b"" if VERBOSE else gpg.stderr.read()
+    said = gpg.stderr.read()
     if said:
         log(said.decode(errors="replace").rstrip())
     if gpg.wait() or not packed:
@@ -1808,13 +1968,15 @@ def clipboard_command():
 
 def copy_to_clipboard(text):
     cmd = clipboard_command()
+    # some of them stay running, and $(wh file) would wait for them if they had its stdout
     return bool(cmd) and subprocess.run(cmd, input=text.encode(), check=False,
+                                       stdout=subprocess.DEVNULL,
                                        stderr=subprocess.DEVNULL).returncode == 0
 
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Send and receive files and folders through wormhole.app",
+        prog="wh", description="Send and receive files and folders through wormhole.app",
         epilog="Run wh on its own to paste a link and receive into the current folder, or the one given with -d.")
     ap.add_argument("paths", nargs="*", metavar="path-or-link",
                     help="files and/or folders to send (more than one are combined into a "
@@ -1973,7 +2135,7 @@ def main():
                                   else copy(url, "link")):
                 if shutil.which("notify-send"):
                     subprocess.run(["notify-send", "Wormhole link copied", url], check=False,
-                                   stderr=subprocess.DEVNULL)
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if not split:
                 step("you can share it now, but keep this running until the upload is done")
                 if clipboard_command() and Screen.active and Screen.active.keys.thread:
@@ -2017,15 +2179,19 @@ if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        log("\n" + style("wh: cancelled", RED))
-        sys.exit(1)
+        problem = "\nwh: cancelled"
     except OSError as e:
-        log(style(f"wh: {e}", RED))
-        sys.exit(1)
+        problem = f"wh: {e}"
     except SystemExit as e:
         if not isinstance(e.code, str):
             raise
-        log(style(e.code, RED))
-        sys.exit(1)
+        problem = e.code
+    else:
+        problem = None
     finally:
         Screen.close()
+    if problem:
+        log(style(problem, RED))
+        with contextlib.suppress(OSError):
+            sys.stdout.flush()
+        os._exit(1)  # sys.exit() would wait for requests that are still going on
