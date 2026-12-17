@@ -2,17 +2,20 @@
 """wh: send and receive files and folders through wormhole.app, end-to-end encrypted.
 
 send:     wh <folder-or-file>... [-n NAME] [-z] [-a] [-p] [-e 1h|2h|6h|12h|24h]
-             [-l 1|5|10|20|50|100] [-m NOTE] [-c] [--no-copy] [--split] [-v]
+             [-l 1|5|10|20|50|100] [-m NOTE] [-c | -u] [--split] [-v]
+          <command> | wh - [-n NAME] [...]
 receive:  wh            (then paste the link)
           wh '<link>' [-d FOLDER] [--raw] [-v]
           wh <code>       (the end of the link, as shown when sending)
 needs:    python-cryptography (pacman -S python-cryptography, or pip install cryptography),
           gpg (only for password-protected files); on Linux also tar, wl-clipboard or xclip
 
-Sending tars folders (a single file goes as is), uploads, prints the share link and copies
-it to the clipboard. -z makes a zip instead of a tar, and -a sends the files as they are,
-without packing them into anything. With -p the tar or zip is also encrypted with a password
+Sending tars folders (a single file goes as is), uploads and prints the share link. -c copies
+the command for the recipient to the clipboard, and -u the link. -z makes a zip instead of a
+tar, and -a sends the files as they are, without packing them into anything. With -p the tar or zip is also encrypted with a password
 (gpg, AES-256), so the link alone is not enough to open it.
+
+With - whatever is piped in is sent as one file, called NAME. -p encrypts that as well.
 
 The link works as soon as the upload starts: whoever opens it waits until it is complete.
 
@@ -586,9 +589,9 @@ class Screen:
 
 
 class Bar:
-    """A progress bar, only drawn on a terminal. Without a total it shows the time instead. A
-    passing one shows up if the work takes a moment, and is wiped when done. With files, they
-    fly through the animation meanwhile."""
+    """A progress bar, only drawn on a terminal. Without a total it shows the time, and the size
+    so far if there is one. A passing one shows up if the work takes a moment, and is wiped when
+    done. With files, they fly through the animation meanwhile."""
 
     def __init__(self, verb, total=None, passing=False, files=False):
         self.verb, self.passing, self.files = verb, passing, files
@@ -613,7 +616,8 @@ class Bar:
     def line(self, end=False):
         took = max(time.monotonic() - self.start, 0.001)
         if self.total is None:
-            return f"  {self.verb}  {int(took) // 60}:{int(took) % 60:02d}"
+            size = f"  {human(self.count)}" if self.count else ""
+            return f"  {self.verb}  {int(took) // 60}:{int(took) % 60:02d}{size}"
         share = min(self.count / self.total, 1)
         speed = self.count / took
         info = [f" {share * 100:3.0f}%", f"  {human(self.count)} of {human(self.total)}"]
@@ -1148,10 +1152,11 @@ Without it they would have to download {count} files and join them by hand.
 
 
 def use_website(sources, packed):
-    """Open the website. packed is the encrypted tar if there is one: it has to be kept."""
+    """Open the website. packed is a temporary file to use instead of sources, if there is one:
+    it has to be kept."""
     if packed:
         name = free_name(os.path.basename(packed), os.getcwd())
-        step(f"saving {name} here, because the website can't add the password…")
+        step(f"saving {name} here, so you can drop it on the website…")
         shutil.move(packed, name)
         sources = [os.path.abspath(name)]
     log(f"\ndrop this on {style(SITE, BOLD, CYAN)} and keep the page open until the download has finished:")
@@ -1174,6 +1179,8 @@ def unpack_command(name):
         return f"gpg -o {z} -d {q} && unzip {z}"
     if name.endswith((".tar.gz", ".tar")):
         return f"tar -xf {q}"
+    if name.endswith(".gpg"):
+        return f"gpg -o {shlex.quote(name[:-len('.gpg')])} -d {q}"
     return f"unzip {q}" if name.endswith(".zip") else None
 
 
@@ -1810,15 +1817,19 @@ GPG_ENCRYPT = ["--cipher-algo", "AES256", "--s2k-digest-algo", "SHA512", "--s2k-
                "--compress-algo", "none", "--symmetric"]
 
 
+def check_name(name):
+    if name in ("", ".", "..") or "/" in name or not name.isprintable():
+        sys.exit("wh: --name must be a plain, non-empty file name")
+    return name
+
+
 def archive_name(name, ext):
     """Turn a user-supplied name into <name><ext>."""
     for old in (".tar.gz", ".tgz", ".tar", ".zip"):
         if name.lower().endswith(old):
             name = name[:-len(old)]
             break
-    if not name or "/" in name or not name.isprintable():
-        sys.exit("wh: --name must be a plain, non-empty file name")
-    return name + ext
+    return check_name(name) + ext
 
 
 def resolve_sources(paths):
@@ -1913,12 +1924,13 @@ def pack(sources, target, password=None, as_zip=False):
         detail(shlex.join(tar))
         return run_tar(tar, out if password else None)
 
-    if not password:
-        if not write(target):
-            sys.exit("wh: packing failed, nothing uploaded")
-        return
+    if not (lock(write, target, password) if password else write(target)):
+        sys.exit("wh: packing failed, nothing uploaded")
 
-    # piped straight into gpg, so the unencrypted archive is never written to disk
+
+def lock(write, target, password):
+    """Encrypt what write(pipe) writes to target. It goes straight into gpg, so it is never on
+    disk unencrypted. True if that and write itself worked."""
     gpg = subprocess.Popen(
         ["gpg", "--quiet", "--yes", *GPG_PASSWORD, "--output", target, *GPG_ENCRYPT],
         stdin=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -1933,8 +1945,52 @@ def pack(sources, target, password=None, as_zip=False):
     said = gpg.stderr.read()
     if said:
         log(said.decode(errors="replace").rstrip())
-    if gpg.wait() or not packed:
-        sys.exit("wh: packing failed, nothing uploaded")
+    return gpg.wait() == 0 and packed
+
+
+def take_stdin():
+    """What is piped in, as (the first of it, a file with the rest). From then on the keyboard
+    is stdin, for questions and keys."""
+    piped = open(os.dup(0), "rb", buffering=0)
+    # this waits, so the program before the pipe can still ask for a password or so
+    start = piped.read(1 << 16)
+    if not start:
+        sys.exit("wh: nothing was piped in, nothing uploaded")
+    try:
+        keyboard = os.open("CONIN$" if WINDOWS else "/dev/tty", os.O_RDWR)
+    except OSError:  # no terminal, for example in a cron job
+        keyboard = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(keyboard, 0)
+    os.close(keyboard)
+    return start, piped
+
+
+def is_text(start):
+    """Going by the start of a file."""
+    try:
+        return "\0" not in codecs.getincrementaldecoder("utf-8")().decode(start)
+    except UnicodeDecodeError:
+        return False
+
+
+def save_piped(start, piped, target, password=None):
+    """Write what is piped in to target, encrypted if there is a password. Returns its size."""
+    with Bar("reading", passing=True) as bar:
+        def write(out):
+            chunk = start
+            while chunk:
+                out.write(chunk)
+                bar.add(len(chunk))
+                chunk = piped.read(1 << 20)
+            return True
+
+        if password:
+            if not lock(write, target, password):
+                sys.exit("wh: encrypting failed, nothing uploaded")
+        else:
+            with open(target, "wb") as f:
+                write(f)
+    return bar.count
 
 
 def describe(sources):
@@ -1977,11 +2033,14 @@ def copy_to_clipboard(text):
 def main():
     ap = argparse.ArgumentParser(
         prog="wh", description="Send and receive files and folders through wormhole.app",
-        epilog="Run wh on its own to paste a link and receive into the current folder, or the one given with -d.")
+        epilog="Run wh on its own to paste a link and receive into the current folder, or the one "
+               "given with -d. To send the output of a command: command | wh - -n NAME")
     ap.add_argument("paths", nargs="*", metavar="path-or-link",
                     help="files and/or folders to send (more than one are combined into a "
-                         "single archive), or one wormhole.app link or code to receive")
-    ap.add_argument("-n", "--name", help="name for the tar or zip (the extension is added)")
+                         "single archive), - to send what is piped in, or one wormhole.app "
+                         "link or code to receive")
+    ap.add_argument("-n", "--name", help="name for the tar or zip (the extension is added), or for "
+                                       "what is piped in")
     ap.add_argument("-z", "--zip", action="store_true", help="make a zip instead of a tar")
     ap.add_argument("-a", "--as-is", action="store_true",
                     help="send the files as they are, without a tar or zip")
@@ -1991,9 +2050,11 @@ def main():
     ap.add_argument("-l", "--limit", type=int, choices=sorted(LIMITS), help="max downloads")
     ap.add_argument("-m", "--note", metavar="TEXT",
                     help="a note for the recipient, shown when they receive")
-    ap.add_argument("-c", "--copy-command", action="store_true",
-                    help="copy the wh command for the recipient instead of the link")
-    ap.add_argument("--no-copy", action="store_true", help="don't touch the clipboard")
+    copying = ap.add_mutually_exclusive_group()
+    copying.add_argument("-c", "--copy-command", action="store_true",
+                         help="copy the wh command for the recipient as soon as it is there")
+    copying.add_argument("-u", "--copy-url", action="store_true",
+                         help="copy the link as soon as it is there")
     ap.add_argument("--no-animation", action="store_true", help="only show the progress bar")
     ap.add_argument("-d", "--dir", metavar="FOLDER",
                     help="when receiving, the folder to save into (default: the current one); "
@@ -2010,8 +2071,6 @@ def main():
     global VERBOSE, ANIMATE
     VERBOSE = a.verbose
     ANIMATE = ANIMATE and not a.no_animation
-    if a.copy_command and a.no_copy:
-        ap.error("-c and --no-copy don't go together")
 
     link = None
     if len(a.paths) == 1:
@@ -2023,8 +2082,8 @@ def main():
         ap.error("give one link on its own to receive")
     if (link or not a.paths) and (a.name is not None or a.password or a.expire
                                   or a.limit or a.split or a.zip or a.as_is
-                                  or a.copy_command or a.note):
-        ap.error("-n, -z, -a, -p, -e, -l, -m, -c and --split only apply when sending files or folders")
+                                  or a.copy_command or a.copy_url or a.note):
+        ap.error("-n, -z, -a, -p, -e, -l, -m, -c, -u and --split only apply when sending files or folders")
     if a.dir is not None:
         if a.paths and not link:
             ap.error("-d only applies when receiving")
@@ -2033,9 +2092,13 @@ def main():
             ap.error(f"not a folder: {a.dir!r}")
     if not a.paths:
         Screen.start(outward=True)
-        link = parse_link(ask("paste a wormhole.app link: "))
+        try:
+            link = parse_link(ask("paste a wormhole.app link: "))
+        except UnicodeDecodeError:
+            pass  # something else is piped in
         if not link:
-            sys.exit("wh: that isn't a wormhole.app link")
+            sys.exit("wh: that isn't a wormhole.app link" + (
+                "" if sys.stdin.isatty() else ". To send what is piped in, use: wh -"))
     if link:
         if a.dir:
             try:
@@ -2049,22 +2112,36 @@ def main():
     if a.as_is and (a.name is not None or a.zip or a.password or a.split):
         ap.error("-n, -z, -p and --split need a tar or zip, so they don't go with -a")
 
+    piped = a.paths == ["-"]
+    if piped:
+        if a.zip or a.as_is:
+            ap.error("what is piped in is sent as it is, so -z and -a don't go with -")
+        if not sys.stdin or sys.stdin.isatty():
+            ap.error("- sends what is piped into wh, but nothing is. Use ./- for a file called -")
+    elif "-" in a.paths:
+        ap.error("- can't be combined with files or folders")
+
     if WINDOWS:  # its shells leave wildcards to the program
         a.paths = [m for p in a.paths
                    for m in (not os.path.exists(p) and sorted(glob.glob(p)) or [p])]
-    sources = resolve_sources(a.paths)
-    first = os.path.basename(sources[0])
+    sources = [] if piped else resolve_sources(a.paths)
     as_zip = a.zip or (a.name or "").lower().endswith(".zip")
     ext = ".zip" if as_zip else ".tar.gz"
-    if a.name is not None:
+    if piped:
+        name = a.name if a.name is None else check_name(a.name)
+    elif a.name is not None:
         name = archive_name(a.name, ext)
     elif len(sources) == 1:
-        name = first + ext
+        name = os.path.basename(sources[0]) + ext
     else:
         name = time.strftime("wormhole-%Y%m%d-%H%M%S") + ext
     note = clean_note(a.note or "")
     if len(note) > NOTE_MAX:
         ap.error(f"the note is {len(note)} characters long, the most is {NOTE_MAX}")
+    if piped:
+        start, rest = take_stdin()
+        name = name or time.strftime("wormhole-%Y%m%d-%H%M%S") + (".txt" if is_text(start) else "")
+        piped_name = safe_part(os.fsencode(name))
     Screen.start(room=25 + len(note_rows(note)))
     password = ask_password() if a.password else None
     sent_note = note
@@ -2077,9 +2154,14 @@ def main():
     on_disk = "/var/tmp" if "TMPDIR" not in os.environ and os.access("/var/tmp", os.W_OK) else None
     with tempfile.TemporaryDirectory(prefix="wh-", dir=on_disk) as tmp:
         files, split = None, False
-        if len(sources) == 1 and os.path.isfile(sources[0]) and a.name is None \
+        if piped:
+            target = os.path.join(tmp, name)
+            step("reading what is piped in…")
+            piped_size = save_piped(start, rest, target, password)
+        elif len(sources) == 1 and os.path.isfile(sources[0]) and a.name is None \
                 and not password and not as_zip:
-            name, target = first, sources[0]  # a lone file goes up as is
+            target = sources[0]  # a lone file goes up as is
+            name = os.path.basename(target)
         elif a.as_is:
             files = [(path, n) for path, n in walk(sources) if not os.path.isdir(path)]
             if not files:
@@ -2100,18 +2182,19 @@ def main():
             size = os.path.getsize(target)
             split = needs_split(size + (5000 if note else 0))
             if split and not a.split and not choose_split(name, size):
-                return use_website(sources, target if password else None)
+                return use_website(sources, target if password or piped else None)
             if split and a.limit == 1:
                 warn("with -l 1, a download that breaks off can't be continued. -l 5 leaves room "
                      "to try again")
 
         def share(url, info):
             command = f"wh {link_code(url)}"
-            rows = note_rows(note) + listing(describe(sources))
+            rows = note_rows(note) + listing([(piped_name, human(piped_size))] if piped
+                                             else describe(sources))
             shown = safe_part(os.fsencode(name))
             if files:
                 rows.append(("Sent as", f"separate files  ({human(size)})"))
-            elif target != sources[0]:
+            elif password or not piped and target != sources[0]:
                 rows.append(("Sent as", f"{shown}  ({human(size)})"))
             if "parts" in info:
                 rows.append(("Parts", f"{info['parts']}, so the recipient needs wh"))
@@ -2129,12 +2212,13 @@ def main():
                 if copy_to_clipboard(text):
                     done(f"{what} copied to clipboard")
                     return True
+                warn(f"couldn't copy the {what} to the clipboard")
                 return False
 
-            if not a.no_copy and (copy(command, "command") if a.copy_command
-                                  else copy(url, "link")):
-                if shutil.which("notify-send"):
-                    subprocess.run(["notify-send", "Wormhole link copied", url], check=False,
+            if a.copy_command or a.copy_url:
+                text, what = (command, "command") if a.copy_command else (url, "link")
+                if copy(text, what) and shutil.which("notify-send"):
+                    subprocess.run(["notify-send", f"Wormhole {what} copied", text], check=False,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if not split:
                 step("you can share it now, but keep this running until the upload is done")
@@ -2166,7 +2250,7 @@ def main():
     if split:
         log(f"  the recipient can get wh from {REPO}")
     elif password:
-        log(f"  without wh, the recipient can unpack it with:  {unpack_command(name)}")
+        log(f"  without wh, the recipient can open it with:  {unpack_command(name)}")
 
 
 if __name__ == "__main__":

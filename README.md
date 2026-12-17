@@ -2,8 +2,8 @@
 
 Send and receive files and folders from the command line through
 [wormhole.app](https://wormhole.app), without opening a browser. `wh` packs, encrypts and
-uploads them, then prints the share link and copies it to your clipboard. At the other end,
-`wh` takes the link and puts the files in the current folder.
+uploads them, then prints the share link. At the other end, `wh` takes the link and puts the
+files in the current folder.
 
 This is an unofficial client. It isn't affiliated with Wormhole, and it uses the same API as
 the website, so it could stop working if that changes.
@@ -19,7 +19,7 @@ It needs:
 - Python 3 with [`cryptography`](https://cryptography.io)
 - GNU `tar`
 - `gpg`, only for password-protected files
-- `wl-copy` or `xclip`, only for copying the link
+- `wl-copy` or `xclip`, only for copying the link or command
 
 ```sh
 git clone https://github.com/jones-sam/wormhole.git
@@ -74,11 +74,12 @@ wh photos/ -z                       # a zip instead, photos.zip
 wh *.jpg -a                         # separate files, no tar or zip
 wh photos/ -p                       # also encrypt the tar with a password
 wh photos/ -e 1h -l 5               # expire after 1 hour or 5 downloads
+pg_dump shop | wh - -n shop.sql     # the output of a command, see below
 ```
 
 | Option | What it does |
 | --- | --- |
-| `-n`, `--name NAME` | Name for the tar or zip; the extension is added |
+| `-n`, `--name NAME` | Name for the tar or zip; the extension is added. With `-` the full name of the file |
 | `-z`, `--zip` | Make a zip instead of a tar, for recipients who can't easily open tars |
 | `-a`, `--as-is` | Send the files as they are, without a tar or zip |
 | `-p`, `--password` | Encrypt the tar or zip with a password, which you are prompted for |
@@ -86,20 +87,21 @@ wh photos/ -e 1h -l 5               # expire after 1 hour or 5 downloads
 | `-l`, `--limit` | Maximum downloads: `1`, `5`, `10`, `20`, `50` or `100` |
 | `--split` | Split anything over 5.5 GB [without asking](#files-over-55-gb) |
 | `-m`, `--note TEXT` | Add a [note](#notes) for the recipient |
-| `-c`, `--copy-command` | Copy the `wh` command for the recipient instead of the link |
-| `--no-copy` | Don't copy the link to the clipboard |
+| `-c`, `--copy-command` | Copy the `wh` command for the recipient as soon as it appears |
+| `-u`, `--copy-url` | Copy the link as soon as it appears |
 | `--no-animation` | Show only the progress bar; also works when receiving, or set `WH_NO_ANIMATION` |
 | `-v`, `--verbose` | Show requests, commands, each file as it is packed or unpacked, and other details; also works when receiving |
 
-The link appears, and is copied, as soon as the upload starts. You can share it straight away:
-`wh` at the other end waits until the upload is complete. Keep the sending `wh` running until
-then. If it fails or you stop it, the link is removed. (For [split files](#files-over-55-gb) the
+The link appears as soon as the upload starts. You can share it straight away: `wh` at the other
+end waits until the upload is complete. Keep the sending `wh` running until then. If it fails or you stop it, the link is removed. (For [split files](#files-over-55-gb) the
 link comes at the end.)
 
-While it uploads, press `c` to copy the `wh` command for the recipient, or `l` to copy the link
-again. With `-c` the command is copied from the start.
+Nothing is copied to your clipboard unless you ask. While it uploads, press `c` to copy the `wh`
+command for the recipient, or `l` to copy the link. To have that done for you, add `-c` for the
+command or `-u` for the link.
 
-In a script, `link=$(wh report.pdf)` gives you just the link. Set `NO_COLOR` to turn off colours.
+In a script, `link=$(wh report.pdf)` gives you just the link, and so does a pipe, as in
+`wh report.pdf | qrencode -t utf8`. Set `NO_COLOR` to turn off colours.
 
 Recipients can use `wh` or open the link in a browser. If you used `-p` and they don't have
 `wh`, they unpack the download with:
@@ -117,6 +119,22 @@ combined with a password or split.
 
 With `-z` and `-a`, links are replaced by the files they point to, and links to folders are
 left out.
+
+### Piping data in
+
+With `-`, `wh` sends whatever is piped into it as one file:
+
+```sh
+journalctl -b | wh -                          # as wormhole-<date>-<time>.txt
+pg_dump shop | wh - -n shop.sql               # with a name of your own
+tar -c --zstd photos | wh - -n photos.tar.zst # a tar you made yourself
+docker logs web 2>&1 | wh - -p                # encrypted with a password
+```
+
+It is sent as it is, so `-z` and `-a` don't apply. `wh` has to read all of it before the upload can
+start, and keeps it in a temporary file until then, which takes as much disk space. With `-p` that
+file is encrypted too. If nothing comes in, nothing is sent, but `wh` can't tell whether the command
+stopped halfway: in bash and zsh, `set -o pipefail` makes the whole line fail then, after the upload.
 
 ### Notes
 
