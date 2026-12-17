@@ -7,6 +7,7 @@ send:     wh <folder-or-file>... [-n NAME] [-z] [-a] [-p] [-e 1h|2h|6h|12h|24h]
 receive:  wh            (then paste the link)
           wh '<link>' [-d FOLDER] [--raw] [-v]
           wh <code>       (the end of the link, as shown when sending)
+          wh --info '<link>'  (only shows what is behind it)
 needs:    python-cryptography (pacman -S python-cryptography, or pip install cryptography),
           gpg (only for password-protected files); on Linux also tar, wl-clipboard or xclip
 
@@ -1724,9 +1725,9 @@ def safe_part(raw: bytes) -> str:
     return "_" if part in ("", ".", "..") else part
 
 
-def listing(items):
-    """Box rows naming the first few of items, a list of (name, details)."""
-    shown = items if len(items) <= 6 else items[:5]
+def listing(items, everything=False):
+    """Box rows naming items, a list of (name, details). Only the first few, or everything."""
+    shown = items if everything or len(items) <= 6 else items[:5]
     rows = [f"{name}  ({info})" for name, info in shown]
     if len(items) > len(shown):
         rows.append(f"and {len(items) - len(shown):,} more")
@@ -1820,8 +1821,9 @@ def note_rows(note):
 USED_UP = "that link has expired or reached its download limit"
 
 
-def open_room(rid, master):
-    """Wait until the upload is complete, then return (auth headers, torrent, room)."""
+def open_room(rid, master, wait=True):
+    """Wait until the upload is complete, then return (auth headers, torrent, room). Without
+    wait, only until it is known what will be uploaded."""
     errors = {403: "the key in that link is wrong, check that you copied all of it",
               404: "no such link, check that you copied all of it", 410: USED_UP}
     salt = base64.b64decode(request(f"{API}/room/{rid}/salt", retries=3,
@@ -1834,7 +1836,7 @@ def open_room(rid, master):
             if room["cloudState"] == "upload-failed":
                 sys.exit("wh: this was never fully uploaded, so it only works in a browser while "
                          "the sender keeps their page open")
-            if room["cloudState"] == "uploaded" and room.get("encryptedTorrentFile"):
+            if room.get("encryptedTorrentFile") and (room["cloudState"] == "uploaded" or not wait):
                 break
             if not waiting:
                 step("the sender is still uploading, waiting…")
@@ -1846,17 +1848,64 @@ def open_room(rid, master):
     return auth, bdecode(meta), room
 
 
+def torrent_files(info):
+    """[(name as a list of parts, encrypted size)] for each file."""
+    if b"files" in info:
+        return [([safe_part(p) for p in f[b"path"]], f[b"length"]) for f in info[b"files"]]
+    return [([safe_part(info[b"name"])], info[b"length"])]
+
+
+def torrent_note(torrent):
+    return Note(torrent.get(b"comment", b"").decode(errors="replace"))
+
+
+def is_index(files):
+    """Whether this is the list of parts of a split file, going by its name."""
+    return len(files) == 1 and files[0][0][-1].endswith(".parts.txt")
+
+
+def room_rows(files, note, room, everything=False):
+    """Box rows about what is in a room, up to when it expires."""
+    # the note comes first, as a file for those who use a browser
+    shown = files[1:] if note.sent and len(files) > 1 else files
+    rows = note.rows()
+    if is_index(files):
+        rows += [("File", files[0][0][-1].removesuffix(".parts.txt")),
+                 ("Sent as", "several parts, the size is shown when receiving")]
+    else:
+        rows += listing([("/".join(parts), human(n)) for parts, n in shown], everything)
+    if len(shown) > 1:
+        rows.append(("Size", human(sum(n for _, n in files))))
+    if room.get("expiresAtTimestampMs"):
+        rows.append(("Expires", expiry(room["expiresAtTimestampMs"] / 1000)))
+    return rows
+
+
+def show_info(rid, master):
+    """Show what is behind a link. This doesn't use up one of its downloads."""
+    try:
+        _, torrent, room = open_room(rid, master, wait=False)
+        files, note = torrent_files(torrent[b"info"]), torrent_note(torrent)
+    except InvalidTag:
+        sys.exit("wh: couldn't decrypt this, is the link complete?")
+    except (KeyError, TypeError, ValueError, IndexError) as e:
+        sys.exit(f"wh: this is damaged or in an unknown format: {e}")
+    note.ask(files[-1][0][-1].removesuffix(".parts.txt"), [])
+    rows = room_rows(files, note, room, everything=True)
+    if isinstance(room.get("remainingDownloads"), int):
+        rows.append(("Downloads", f"{room['remainingDownloads']} left"))
+    if room["cloudState"] != "uploaded":
+        rows.append(("Status", "still uploading"))
+    box("Behind this link", rows, room_link(rid, master))
+
+
 def download(rid, master, folder, into=None, raw=False, passwords=None):
     """Download and decrypt everything in the room into folder. Returns the sender's Note. Its
     file is only kept if raw or still locked. A password asked for it is added to passwords.
     Given the open file into, write the room's only file there instead."""
     auth, torrent, room = open_room(rid, master)
     info = torrent[b"info"]
-    note = Note(torrent.get(b"comment", b"").decode(errors="replace"))
-    if b"files" in info:
-        files = [([safe_part(p) for p in f[b"path"]], f[b"length"]) for f in info[b"files"]]
-    else:
-        files = [([safe_part(info[b"name"])], info[b"length"])]
+    note, files = torrent_note(torrent), torrent_files(info)
     if into and len(files) != 1:
         raise ValueError("expected a single file")
     total, plen, hashes = sum(n for _, n in files), info[b"piece length"], info[b"pieces"]
@@ -1871,16 +1920,10 @@ def download(rid, master, folder, into=None, raw=False, passwords=None):
         note.ask(files[-1][0][-1].removesuffix(".parts.txt"), passwords)
     if into:
         detail(f"receiving {files[0][0][-1]}")
-    elif len(files) == 1 and files[0][0][-1].endswith(".parts.txt"):
+    elif is_index(files):
         step("getting the list of parts…")
     else:
-        # the note comes first, as a file for those who use a browser
-        shown = files[1:] if note.sent and len(files) > 1 else files
-        rows = note.rows() + listing([("/".join(parts), human(n)) for parts, n in shown])
-        if len(shown) > 1:
-            rows.append(("Size", human(total)))
-        if room.get("expiresAtTimestampMs"):
-            rows.append(("Expires", expiry(room["expiresAtTimestampMs"] / 1000)))
+        rows = room_rows(files, note, room)
         left = room.get("remainingDownloads")
         if isinstance(left, int):
             rows.append(("Downloads", f"{max(left - 1, 0)} left after this one"))
@@ -2492,6 +2535,8 @@ def main():
     ap.add_argument("-d", "--dir", metavar="FOLDER",
                     help="when receiving, the folder to save into (default: the current one); "
                          "created if it doesn't exist")
+    ap.add_argument("--info", action="store_true",
+                    help="show what is behind a link, without downloading it")
     ap.add_argument("--raw", action="store_true",
                     help="when receiving, save files as they are: no decrypting or unpacking")
     ap.add_argument("-v", "--verbose", action="store_true",
@@ -2523,6 +2568,12 @@ def main():
         a.dir = os.path.expanduser(a.dir)
         if not a.dir or os.path.lexists(a.dir) and not os.path.isdir(a.dir):
             ap.error(f"not a folder: {a.dir!r}")
+    if a.info:
+        if a.paths and not link:
+            ap.error("--info needs a link")
+        if a.raw or a.dir is not None:
+            ap.error("--info doesn't save anything, so -d and --raw don't go with it")
+        ANIMATE = False  # nothing is transferred
     if not a.paths:
         Screen.start(outward=True)
         try:
@@ -2532,6 +2583,9 @@ def main():
         if not link:
             sys.exit("wh: that isn't a wormhole.app link" + (
                 "" if sys.stdin.isatty() else ". To send what is piped in, use: wh -"))
+    if link and a.info:
+        Screen.start(outward=True)
+        return show_info(*link)
     if link:
         if a.dir:
             try:

@@ -185,6 +185,15 @@ wh '<link>' -d ~/Downloads
 
 Each receive counts as one download towards the link's limit.
 
+### Looking first
+
+`--info` shows the files, their sizes, the note, when the link expires and how many downloads are
+left. Nothing is downloaded, and it doesn't count towards the limit:
+
+```sh
+wh --info '<link>'
+```
+
 ## Files over 5.5 GB
 
 Wormhole stores at most 5.5 GB per link. For anything bigger, `wh` asks what to do:
