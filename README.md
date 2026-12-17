@@ -126,8 +126,9 @@ wh photos/ -m "The beach ones are in the second folder"
 
 Recipients with `wh` see the note above the list of files before the download starts. In a browser
 it is a separate `note.txt` next to the files, or part of the instructions if the upload was split.
-Notes can be up to 500 characters. They are encrypted like the files, but `-p` doesn't cover them:
-anyone with the link can read the note, so don't put the password in it.
+Notes can be up to 500 characters. They are encrypted like the files. With `-p` the note is also
+encrypted with the password: `wh` asks for it before the download, shows the note, and uses the
+same password for the files. In a browser it is then a `note.txt.gpg`, which `gpg -d` can open.
 
 ## Receive
 

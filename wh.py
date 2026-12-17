@@ -91,6 +91,7 @@ MAC = sys.platform == "darwin"
 # other systems have a different tar or none, so there Python does it
 GNU_TAR = sys.platform.startswith("linux") and not os.environ.get("WH_PYTHON_TAR")
 NOTE_MAX = 500  # characters
+PGP_MESSAGE = "-----BEGIN PGP MESSAGE-----"
 INDEX_MAGIC = "wh split file, version 1"
 
 LINK = re.compile(r"(?:https?://)?(?:www\.)?wormhole\.app/([\w-]+)/?(?:#([\w-]*)=*)?", re.ASCII)
@@ -1037,7 +1038,9 @@ def make_index(name, size, parts, expires, note=""):
     lines = [INDEX_MAGIC, "",
              f"{name} was too big for one link, so it was sent in {len(parts)} parts.", "",
              # indented, so nothing in it can pass for one of the fields below
-             *(["Note from the sender:", *(f"  {n}" for n in note.splitlines()), ""]
+             *(["The sender left a note. To read it, run gpg -d on this file, with the password:",
+                "", note, ""] if note.startswith(PGP_MESSAGE) else
+               ["Note from the sender:", *(f"  {n}" for n in note.splitlines()), ""]
                if note else []),
              f"The easy way: install wh from {REPO}",
              "then run wh and paste the link that gave you this file.", "",
@@ -1171,6 +1174,66 @@ def clean_note(text):
     return "\n".join(lines).strip()
 
 
+def gpg_text(args, password, text):
+    """Pipe a short text through gpg with a password. None if that didn't work out."""
+    if not shutil.which("gpg"):
+        return None
+    res = subprocess.run(["gpg", "--quiet", *GPG_PASSWORD, *args], capture_output=True,
+                         input=password.encode() + b"\n" + text.encode(errors="replace"))
+    return res.stdout.decode(errors="replace") if res.returncode == 0 else None
+
+
+def lock_note(note, password):
+    """The note encrypted with the password, as text."""
+    locked = gpg_text(["--armor", *GPG_ENCRYPT], password, note)
+    if not locked:
+        sys.exit("wh: encrypting the note failed, nothing uploaded")
+    return locked.replace("\r", "").strip()
+
+
+class Note:
+    """The note that came with a download. text is empty while it is locked by a password."""
+
+    def __init__(self, sent):
+        self.sent, self.text, self.path = sent, "", None  # path: its copy for browsers
+        self.locked = sent.startswith(PGP_MESSAGE) and len(sent) < 5000
+        if not self.locked:
+            self.show(sent)
+            self.sent = self.text
+
+    def show(self, text):
+        if len(text) <= NOTE_MAX and clean_note(text) == text:  # or it isn't made by wh
+            self.text = text
+
+    def unlock(self, password):
+        """Whether the password was right."""
+        text = gpg_text(["--decrypt"], password, self.sent)
+        if text is None:
+            return False
+        self.locked = False
+        self.show(text.replace("\r", ""))
+        return True
+
+    def ask(self, name, passwords):
+        """Ask for the password, and add it to passwords if it is right."""
+        while self.locked and shutil.which("gpg"):
+            try:
+                pw = Screen.prompt(f"password for {name} (empty to skip): ", hidden=True)
+            except EOFError:
+                return
+            except KeyboardInterrupt:
+                sys.exit("wh: cancelled")
+            if not pw:
+                return
+            if self.unlock(pw):
+                passwords.append(pw)
+            else:
+                warn("wrong password, try again")
+
+    def rows(self):
+        return [("Note", "locked, needs the password")] if self.locked else note_rows(self.text)
+
+
 def note_rows(note):
     """Box rows with the whole note, wrapped."""
     width = max(columns() - 18, 20)
@@ -1207,15 +1270,13 @@ def open_room(rid, master):
     return auth, bdecode(meta), room
 
 
-def download(rid, master, folder, into=None, raw=False):
-    """Download and decrypt everything in the room into folder. Returns the sender's note, if
-    any, which is only kept as a file if raw.
+def download(rid, master, folder, into=None, raw=False, passwords=None):
+    """Download and decrypt everything in the room into folder. Returns the sender's Note. Its
+    file is only kept if raw or still locked. A password asked for it is added to passwords.
     Given the open file into, write the room's only file there instead."""
     auth, torrent, room = open_room(rid, master)
     info = torrent[b"info"]
-    note = torrent.get(b"comment", b"").decode(errors="replace")
-    if len(note) > NOTE_MAX or clean_note(note) != note:
-        note = ""  # not made by wh
+    note = Note(torrent.get(b"comment", b"").decode(errors="replace"))
     if b"files" in info:
         files = [([safe_part(p) for p in f[b"path"]], f[b"length"]) for f in info[b"files"]]
     else:
@@ -1229,14 +1290,17 @@ def download(rid, master, folder, into=None, raw=False):
     # check this first: the next request uses up one of the link's downloads
     if total > shutil.disk_usage(folder).free:
         sys.exit(f"wh: not enough disk space here for {human(total)}")
+    if not into and not raw:
+        # now, because the note may matter before downloading, and it is needed later anyway
+        note.ask(files[-1][0][-1].removesuffix(".parts.txt"), passwords)
     if into:
         detail(f"receiving {files[0][0][-1]}")
     elif len(files) == 1 and files[0][0][-1].endswith(".parts.txt"):
         step("getting the list of parts…")
     else:
         # the note comes first, as a file for those who use a browser
-        shown = files[1:] if note and len(files) > 1 else files
-        rows = note_rows(note) + listing([("/".join(parts), human(n)) for parts, n in shown])
+        shown = files[1:] if note.sent and len(files) > 1 else files
+        rows = note.rows() + listing([("/".join(parts), human(n)) for parts, n in shown])
         if len(shown) > 1:
             rows.append(("Size", human(total)))
         if room.get("expiresAtTimestampMs"):
@@ -1284,12 +1348,14 @@ def download(rid, master, folder, into=None, raw=False):
                     ece_decrypt(read, n, master, out)
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
-    if note and len(files) > 1 and not raw:
+    if note.sent and len(files) > 1 and not raw:
         path = os.path.join(folder, *files[0][0])
-        if os.path.getsize(path) < 5000:
+        if os.path.getsize(path) < 6000:
             with open(path, "rb") as f:
-                same = f.read() == note_file(note)
-            if same:
+                same = f.read() == note_file(note.sent)
+            if same and note.locked:
+                note.path = path
+            elif same:
                 os.remove(path)  # it has been shown
     return note
 
@@ -1312,8 +1378,9 @@ def gpg_kind(path):
     return {3: "password", 1: "key"}.get(tag)
 
 
-def decrypt(path, target, kind):
-    """Decrypt a gpg file to target. False if that didn't work out."""
+def decrypt(path, target, kind, passwords):
+    """Decrypt a gpg file to target. False if that didn't work out. The passwords are tried
+    before asking, and the right one is added."""
     name = os.path.basename(path)
     if not shutil.which("gpg"):
         warn("install gpg to decrypt this")
@@ -1322,9 +1389,12 @@ def decrypt(path, target, kind):
     if kind == "key":  # encrypted to someone's key: gpg asks for whatever it needs
         with Screen.paused():
             return subprocess.run(cmd + ["--decrypt", path]).returncode == 0
+    known = list(passwords)
     while True:
+        asked = not known
         try:
-            pw = Screen.prompt(f"password for {name} (empty to skip): ", hidden=True)
+            pw = known.pop() if known else Screen.prompt(
+                f"password for {name} (empty to skip): ", hidden=True)
         except (EOFError, KeyboardInterrupt):
             return False
         if not pw:
@@ -1334,9 +1404,12 @@ def decrypt(path, target, kind):
             res = subprocess.run(cmd + GPG_PASSWORD + ["--decrypt", path],
                                  input=pw.encode() + b"\n", capture_output=True)
         if res.returncode == 0:
+            if asked:
+                passwords.append(pw)
             return True
         err = res.stderr.decode(errors="replace").strip()
-        warn("wrong password, try again" if "Bad session key" in err else err)
+        if asked or "Bad session key" not in err:
+            warn("wrong password, try again" if "Bad session key" in err else err)
 
 
 TAR_ERRORS = (tarfile.TarError, OSError, EOFError, ValueError, zlib.error)
@@ -1418,14 +1491,14 @@ def unzip(path, folder):
         return False
 
 
-def unpack(path, tmp):
+def unpack(path, tmp, passwords):
     """Decrypt and untar or unzip path as far as possible. Returns the paths to keep."""
     encrypted = False
     kind = gpg_kind(path)
     if kind:
         name = GPG_NAME.sub("", os.path.basename(path)) or "decrypted"
         target = os.path.join(tempfile.mkdtemp(dir=tmp), name)
-        if not decrypt(path, target, kind):
+        if not decrypt(path, target, kind, passwords):
             warn("not decrypted, keeping the encrypted file")
             return [path]
         path, encrypted = target, True
@@ -1477,7 +1550,7 @@ def place(path, folder):
     return name
 
 
-def join_parts(index, folder, link, note=""):
+def join_parts(index, folder, link, note):
     """Download the parts listed in index into one file in folder. Returns its path.
     Parts that an earlier try finished are kept."""
     name, parts = index
@@ -1489,8 +1562,8 @@ def join_parts(index, folder, link, note=""):
         have = f.seek(0, os.SEEK_END)
         if total - have > shutil.disk_usage(folder).free:
             sys.exit(f"wh: not enough disk space here for {human(total)}")
-        box("Receiving", note_rows(note) + [("File", f"{name}  ({human(total)})"),
-                                            ("Parts", str(len(parts)))], link)
+        box("Receiving", note.rows() + [("File", f"{name}  ({human(total)})"),
+                                        ("Parts", str(len(parts)))], link)
         end = 0
         for i, (n, link) in enumerate(parts, 1):
             start, end = end, end + n
@@ -1514,8 +1587,10 @@ def receive(rid, master, raw=False, into=None):
     partial = os.path.join(here, f".wh-partial-{rid}")
     saved_index = os.path.join(partial, "index.txt")
 
+    passwords = []  # the right ones so far
+
     def finish(path, tmp, keep_as_is):
-        for p in [path] if keep_as_is else unpack(path, tmp):
+        for p in [path] if keep_as_is else unpack(path, tmp, passwords):
             name = os.path.join(into or "", safe_part(os.fsencode(place(p, here))))
             if sys.stdout.isatty() and sys.stderr.isatty():
                 done(f"saved {style(name, BOLD)}")
@@ -1529,9 +1604,9 @@ def receive(rid, master, raw=False, into=None):
             os.mkdir(got)
             try:
                 index = parse_index(saved_index) if os.path.exists(saved_index) else None
-                note = ""
+                note = Note("")
                 if not index:
-                    note = download(rid, master, got, raw=raw)
+                    note = download(rid, master, got, raw=raw, passwords=passwords)
                     names = os.listdir(got)
                     only = os.path.join(got, names[0]) if len(names) == 1 else None
                     if only and os.path.isfile(only):
@@ -1550,7 +1625,13 @@ def receive(rid, master, raw=False, into=None):
                 sys.exit(f"wh: the download is damaged or in an unknown format: {e}")
             for name in sorted(os.listdir(got)):
                 path = os.path.join(got, name)
-                finish(path, tmp, raw or os.path.isdir(path))
+                if path != note.path:
+                    finish(path, tmp, raw or os.path.isdir(path))
+            if note.path:  # the password was skipped at first
+                if any(map(note.unlock, passwords)):
+                    box("Note", note.rows())
+                else:
+                    finish(note.path, tmp, True)
     except OSError as e:
         sys.exit(f"wh: {e}")
     except KeyboardInterrupt:
@@ -1567,6 +1648,8 @@ def receive(rid, master, raw=False, into=None):
 # process list. When encrypting, the data follows it.
 GPG_PASSWORD = ["--batch", "--no-symkey-cache", "--pinentry-mode", "loopback",
                 "--passphrase-fd", "0"]
+GPG_ENCRYPT = ["--cipher-algo", "AES256", "--s2k-digest-algo", "SHA512", "--s2k-count", "65011712",
+               "--compress-algo", "none", "--symmetric"]
 
 
 def archive_name(name, ext):
@@ -1677,9 +1760,7 @@ def pack(sources, target, password=None, as_zip=False):
 
     # piped straight into gpg, so the unencrypted archive is never written to disk
     gpg = subprocess.Popen(
-        ["gpg", "--quiet", "--yes", *GPG_PASSWORD,
-         "--cipher-algo", "AES256", "--s2k-digest-algo", "SHA512", "--s2k-count", "65011712",
-         "--compress-algo", "none", "--output", target, "--symmetric"],
+        ["gpg", "--quiet", "--yes", *GPG_PASSWORD, "--output", target, *GPG_ENCRYPT],
         stdin=subprocess.PIPE, stderr=None if VERBOSE else subprocess.PIPE)
     packed = False
     try:
@@ -1824,8 +1905,11 @@ def main():
         ap.error(f"the note is {len(note)} characters long, the most is {NOTE_MAX}")
     Screen.start(room=25 + len(note_rows(note)))
     password = ask_password() if a.password else None
+    sent_note = note
     if password:
         name += ".gpg"
+        if note:
+            sent_note = lock_note(note, password)
 
     # /tmp is often kept in memory, which is no place for a big tar
     on_disk = "/var/tmp" if "TMPDIR" not in os.environ and os.access("/var/tmp", os.W_OK) else None
@@ -1855,6 +1939,9 @@ def main():
             split = needs_split(size + (5000 if note else 0))
             if split and not a.split and not choose_split(name, size):
                 return use_website(sources, target if password else None)
+            if split and a.limit == 1:
+                warn("with -l 1, a download that breaks off can't be continued. -l 5 leaves room "
+                     "to try again")
 
         def share(url, info):
             command = f"wh {link_code(url)}"
@@ -1896,7 +1983,7 @@ def main():
                         f"{style('l', BOLD, CYAN)} for the link")
 
         options = {"lifetime": EXPIRE.get(a.expire), "max_downloads": a.limit, "on_ready": share,
-                   "note": note}
+                   "note": sent_note}
         if split:
             upload_split(target, name, **options)
         else:
@@ -1904,11 +1991,12 @@ def main():
             if note:  # for those who use a browser
                 sending = files or [(target, name)]
                 taken = {n.split("/")[0].lower() for _, n in sending}
-                title = next(t for t in ["note.txt", *(f"note-{i}.txt" for i in range(2, 10**6))]
+                ext = ".txt.gpg" if password else ".txt"
+                title = next(t for t in (f"note{i}{ext}" for i in ["", *range(2, 10**6)])
                              if t not in taken)
                 path = os.path.join(tmp, ".note")
                 with open(path, "wb") as f:
-                    f.write(note_file(note))
+                    f.write(note_file(sent_note))
                 sending = [(path, title), *sending]
             upload(target, name, files=sending, **options)
     done("upload done")
