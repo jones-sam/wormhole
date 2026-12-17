@@ -85,6 +85,7 @@ wh photos/ -e 1h -l 5               # expire after 1 hour or 5 downloads
 | `-e`, `--expire` | Link lifetime: `1h`, `2h`, `6h`, `12h` or `24h` |
 | `-l`, `--limit` | Maximum downloads: `1`, `5`, `10`, `20`, `50` or `100` |
 | `--split` | Split anything over 5.5 GB [without asking](#files-over-55-gb) |
+| `-m`, `--note TEXT` | Add a [note](#notes) for the recipient |
 | `-c`, `--copy-command` | Copy the `wh` command for the recipient instead of the link |
 | `--no-copy` | Don't copy the link to the clipboard |
 | `--no-animation` | Show only the progress bar; also works when receiving, or set `WH_NO_ANIMATION` |
@@ -116,6 +117,17 @@ combined with a password or split.
 
 With `-z` and `-a`, links are replaced by the files they point to, and links to folders are
 left out.
+
+### Notes
+
+```sh
+wh photos/ -m "The beach ones are in the second folder"
+```
+
+Recipients with `wh` see the note above the list of files before the download starts. In a browser
+it is a separate `note.txt` next to the files, or part of the instructions if the upload was split.
+Notes can be up to 500 characters. They are encrypted like the files, but `-p` doesn't cover them:
+anyone with the link can read the note, so don't put the password in it.
 
 ## Receive
 

@@ -2,7 +2,7 @@
 """wh: send and receive files and folders through wormhole.app, end-to-end encrypted.
 
 send:     wh <folder-or-file>... [-n NAME] [-z] [-a] [-p] [-e 1h|2h|6h|12h|24h]
-             [-l 1|5|10|20|50|100] [-c] [--no-copy] [--split] [-v]
+             [-l 1|5|10|20|50|100] [-m NOTE] [-c] [--no-copy] [--split] [-v]
 receive:  wh            (then paste the link)
           wh '<link>' [-d FOLDER] [--raw] [-v]
           wh <code>       (the end of the link, as shown when sending)
@@ -33,6 +33,7 @@ Receiving derives the reader token from the link, then does the same in reverse.
 """
 import argparse
 import base64
+import codecs
 import colorsys
 import contextlib
 import getpass
@@ -42,6 +43,7 @@ import hashlib
 import json
 import math
 import os
+import queue
 import re
 import secrets
 import shlex
@@ -53,6 +55,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import threading
 import time
 import unicodedata
@@ -87,6 +90,7 @@ WINDOWS = os.name == "nt"
 MAC = sys.platform == "darwin"
 # other systems have a different tar or none, so there Python does it
 GNU_TAR = sys.platform.startswith("linux") and not os.environ.get("WH_PYTHON_TAR")
+NOTE_MAX = 500  # characters
 INDEX_MAGIC = "wh split file, version 1"
 
 LINK = re.compile(r"(?:https?://)?(?:www\.)?wormhole\.app/([\w-]+)/?(?:#([\w-]*)=*)?", re.ASCII)
@@ -317,9 +321,11 @@ class Screen:
         self.outward, self.lines, self.bar, self.wormhole = outward, [], None, None
         self.keys, self.stop, self.began = Keys(), threading.Event(), time.monotonic()
         self.since = None  # when the transfer began
+        self.asking = None  # the question on the last line, with what has been typed
 
     @classmethod
-    def start(cls, outward=False):
+    def start(cls, outward=False, room=25):
+        """room is how many lines will probably follow below the animation."""
         if not TERMINAL or cls.active:
             return
         self = cls(outward)
@@ -327,8 +333,8 @@ class Screen:
         with OUTPUT:
             if ANIMATE and not VERBOSE:  # then other programs write to the terminal too
                 size = self.size()
-                for height in (11, 7):  # what sending shows below it takes about 24 lines
-                    if size.lines >= height + 25 or height == 7 and size.lines >= 16:
+                for height in (11, 7):
+                    if size.lines >= height + room or height == 7 and size.lines >= 16:
                         if size.columns > Wormhole.width_for(height):
                             self.wormhole = Wormhole(height, outward)
                         break
@@ -359,7 +365,7 @@ class Screen:
     @classmethod
     @contextlib.contextmanager
     def paused(cls):
-        """While something is asked, which needs the keyboard and an ordinary terminal."""
+        """While another program needs the keyboard and an ordinary terminal."""
         self = cls.active
         cls.close(erase=True)
         try:
@@ -367,6 +373,46 @@ class Screen:
         finally:
             if self:
                 cls.start(self.outward)
+
+    @classmethod
+    def prompt(cls, question, hidden=False):
+        """Ask for a line of text below the animation, which goes on meanwhile. Like input()
+        and getpass(), this can raise EOFError and KeyboardInterrupt."""
+        self = cls.active
+        if not self or not self.keys.thread:
+            with cls.paused():
+                if hidden:
+                    return getpass.getpass(question)
+                # on stderr, so stdout only ever has results
+                print(question, end="", file=sys.stderr, flush=True)
+                return input()
+        typed, self.keys.typed = "", queue.SimpleQueue()
+        try:
+            while True:
+                with OUTPUT:
+                    self.asking = question + ("" if hidden else typed)
+                    self.draw()
+                try:
+                    char = self.keys.typed.get(timeout=0.2)  # so Ctrl-C also works on Windows
+                except queue.Empty:
+                    continue
+                if char in ("\r", "\n"):
+                    return typed
+                if char == "\x03":
+                    raise KeyboardInterrupt
+                if char is None or char == "\x04" and not typed:  # Ctrl-D
+                    raise EOFError
+                if char in ("\x7f", "\b"):
+                    typed = typed[:-1]
+                elif char == "\x15":  # Ctrl-U
+                    typed = ""
+                elif char >= " ":
+                    typed += char
+        finally:
+            self.keys.typed = None
+            with OUTPUT:
+                self.asking = None
+                self.log(question + ("" if hidden else typed))
 
     @staticmethod
     def size():
@@ -428,6 +474,13 @@ class Screen:
             out = f"\r\033[{up}A" + "".join(f"{row}\033[K\n" for row in self.picture())
             out += f"\033[{below}B" if below else ""
         bar = self.bar.line() if self.bar and self.bar.visible() else ""
+        if self.asking is not None:
+            bar, width = self.asking, self.size().columns
+            while cells(bar) >= width > 1:  # show the end of a long answer
+                bar = bar[1:]
+            bar += "\033[?25h"
+        elif self.wormhole:
+            bar += "\033[?25l"
         # 2026 makes terminals that know it show the whole change at once
         self.write(f"\033[?2026h{out}\r\033[K{bar}\033[?2026l")
 
@@ -505,6 +558,7 @@ class Keys:
 
     def __init__(self):
         self.actions, self.stop = {}, threading.Event()
+        self.typed = None  # a queue that gets every key instead, while something is asked
         self.thread = self.saved = None
 
     def foreground(self):
@@ -525,29 +579,43 @@ class Keys:
         self.thread.start()
 
     def read(self):
-        """The key pressed in the next moment, or None."""
+        """The keys pressed in the next moment, or None if the terminal is gone."""
         if WINDOWS:
             import msvcrt
-            if msvcrt.kbhit():
-                return msvcrt.getwch()
-            self.stop.wait(0.1)
-            return None
+            if not msvcrt.kbhit():
+                self.stop.wait(0.05)
+                return ""
+            key = msvcrt.getwch()
+            if key == "\0" or key == "\xe0" and msvcrt.kbhit():
+                msvcrt.getwch()  # an arrow or function key comes as two
+                return ""
+            return key
         import select
         fd = sys.stdin.fileno()
         if select.select([fd], [], [], 0.2)[0]:
             if self.foreground():
-                return os.read(fd, 1).decode(errors="replace")
-            self.stop.wait(0.5)  # moved to the background: the key is for the shell
-        return None
+                data = os.read(fd, 1024)
+                # without the codes for arrows and such
+                return re.sub(r"\033(\[[\d;]*.|O.)?", "", self.decoder.decode(data)) if data else None
+            self.stop.wait(0.5)  # moved to the background: the keys are for the shell
+        return ""
 
     def run(self):
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         try:
             while not self.stop.is_set():
-                action = self.actions.get((self.read() or "").lower())
-                if action:
-                    action()
+                keys = self.read()
+                for key in [None] if keys is None else keys:
+                    typed = self.typed
+                    if typed:
+                        typed.put(key)
+                    elif key and key.lower() in self.actions:
+                        self.actions[key.lower()]()
+                if keys is None:
+                    return
         except (OSError, ValueError):
-            pass  # the terminal is gone
+            if self.typed:
+                self.typed.put(None)  # the terminal is gone
 
     def close(self):
         self.stop.set()
@@ -569,13 +637,10 @@ def b64url(b: bytes) -> str:
 
 
 def ask(prompt):
-    """Like input(), but prompts on stderr so stdout only ever has results."""
-    with Screen.paused():
-        print(prompt, end="", file=sys.stderr, flush=True)
-        try:
-            return input().strip()
-        except (EOFError, KeyboardInterrupt):
-            sys.exit("\nwh: cancelled")
+    try:
+        return Screen.prompt(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        sys.exit("wh: cancelled")
 
 
 def result(future):
@@ -695,7 +760,7 @@ def bdecode(b: bytes):
     return item(0)[0]
 
 
-def build_torrent(name, lengths, plen, hashes, nonce_hex, created, paths=None):
+def build_torrent(name, lengths, plen, hashes, nonce_hex, created, paths=None, note=""):
     """lengths are the encrypted sizes. paths is only for several files: a list of parts each."""
     info = {"name": os.fsencode(name), "nonce": nonce_hex,
             "piece length": plen, "pieces": b"".join(hashes), "private": 1}
@@ -709,6 +774,8 @@ def build_torrent(name, lengths, plen, hashes, nonce_hex, created, paths=None):
     torrent = {"announce": announce, "announce-list": [[announce]],
                "created by": "WebTorrent/0108", "creation date": created,
                "info": info, "private": 1, "url-list": []}
+    if note:
+        torrent["comment"] = note
     return bencode(torrent), hashlib.sha1(bencode(info)).hexdigest()
 
 
@@ -787,11 +854,12 @@ def needs_split(size):
 
 
 def upload(path, name, lifetime=None, max_downloads=None, start=0, size=None, on_ready=None,
-           files=None):
+           files=None, note=""):
     """Upload a file, or size bytes of it from start, and return the link.
     files is for sending several as they are instead: a list of (path, name with folders).
     on_ready gets the link as soon as it can be shared, before the upload itself, and a dict
-    with when it expires and how many downloads it allows."""
+    with when it expires and how many downloads it allows.
+    note is shown when receiving with wh. It isn't a file by itself, see main()."""
     if files:
         sources = [(f, 0, os.path.getsize(f), secrets.token_bytes(16)) for f, _ in files]
     else:
@@ -818,7 +886,7 @@ def upload(path, name, lifetime=None, max_downloads=None, start=0, size=None, on
             bar.add(len(p))
     detail(f"{plural(len(hashes), 'piece')} of up to {human(plen)}")
     torrent, info_hash = build_torrent(name, lengths, plen, hashes, secrets.token_hex(16),
-                                       int(time.time()), [n.split("/") for _, n in files or []])
+                                       int(time.time()), [n.split("/") for _, n in files or []], note)
 
     room_req = {"readerToken": b64(hkdf(master, room_salt, b"authentication", 16)),
                 "salt": b64(room_salt)}
@@ -826,7 +894,7 @@ def upload(path, name, lifetime=None, max_downloads=None, start=0, size=None, on
     rid = room["id"]
     auth = {"Authorization": "Bearer sync-v1 " + b64(base64.b64decode(room["writerToken"]))}
 
-    link = f"{SITE}/{rid}#{b64url(master)}"
+    link = room_link(rid, master)
     stop = threading.Event()
     threading.Thread(target=keep_online, daemon=True,
                      args=(f"{API}/room/{rid}/uploader-online", auth, stop)).start()
@@ -956,7 +1024,7 @@ def unpack_command(name):
     return f"unzip {q}" if name.endswith(".zip") else None
 
 
-def make_index(name, size, parts, expires):
+def make_index(name, size, parts, expires, note=""):
     """Text that wh can parse and a person can follow. parts is a list of (size, link)."""
     name = safe_part(name.encode(errors="replace"))
     files = [f"{name}.part{i:03d}" for i in range(1, len(parts) + 1)]
@@ -968,6 +1036,9 @@ def make_index(name, size, parts, expires):
         steps.append(f"  3. Unpack it:  {command}")
     lines = [INDEX_MAGIC, "",
              f"{name} was too big for one link, so it was sent in {len(parts)} parts.", "",
+             # indented, so nothing in it can pass for one of the fields below
+             *(["Note from the sender:", *(f"  {n}" for n in note.splitlines()), ""]
+               if note else []),
              f"The easy way: install wh from {REPO}",
              "then run wh and paste the link that gave you this file.", "",
              "By hand:",
@@ -1002,7 +1073,7 @@ def parse_index(path):
     return name, parts
 
 
-def upload_split(path, name, lifetime=None, max_downloads=None, on_ready=None):
+def upload_split(path, name, lifetime=None, max_downloads=None, on_ready=None, note=""):
     """Upload path in parts, then an index of them. Returns the link to the index.
     on_ready only gets it at the end, because the index needs the links to all parts."""
     before = os.stat(path)
@@ -1034,8 +1105,8 @@ def upload_split(path, name, lifetime=None, max_downloads=None, on_ready=None):
     with tempfile.TemporaryDirectory(prefix="wh-") as tmp:
         index = os.path.join(tmp, "index")
         with open(index, "w", encoding="utf-8") as f:
-            f.write(make_index(name, size, parts, until))
-        link = upload(index, f"{name}.parts.txt", lifetime, max_downloads)
+            f.write(make_index(name, size, parts, until, note))
+        link = upload(index, f"{name}.parts.txt", lifetime, max_downloads, note=note)
     if on_ready:
         on_ready(link, {"expires": expires, "downloads": max_downloads, "parts": count})
     return link
@@ -1056,6 +1127,14 @@ def parse_link(text):
     if len(key) != 16:
         sys.exit("wh: that link is incomplete: it must include everything after the #")
     return m[1], key
+
+
+def note_file(note):
+    return (note + "\n").encode()
+
+
+def room_link(rid, master):
+    return f"{SITE}/{rid}#{b64url(master)}"
 
 
 def link_code(link):
@@ -1085,8 +1164,25 @@ def listing(items):
             for i, row in enumerate(rows)]
 
 
+def clean_note(text):
+    """A note without anything that could upset a terminal."""
+    lines = ("".join(c for c in line.replace("\t", " ") if c.isprintable()).rstrip()
+             for line in text.splitlines())
+    return "\n".join(lines).strip()
+
+
+def note_rows(note):
+    """Box rows with the whole note, wrapped."""
+    width = max(columns() - 18, 20)
+    rows = []
+    for line in note.splitlines():
+        # wide characters take two columns, which textwrap doesn't know
+        rows += textwrap.wrap(line, width if cells(line) == len(line) else width // 2) or [""]
+    return [("" if i else "Note", row) for i, row in enumerate(rows)]
+
+
 def open_room(rid, master):
-    """Wait until the upload is complete, then return (auth headers, torrent info, room)."""
+    """Wait until the upload is complete, then return (auth headers, torrent, room)."""
     errors = {403: "the key in that link is wrong, check that you copied all of it",
               404: "no such link, check that you copied all of it",
               410: "that link has expired or reached its download limit"}
@@ -1108,13 +1204,18 @@ def open_room(rid, master):
                 animation.enter_context(Bar("waiting", passing=True))
             time.sleep(5)
     meta = decrypt_meta(master, salt, base64.b64decode(room["encryptedTorrentFile"]))
-    return auth, bdecode(meta)[b"info"], room
+    return auth, bdecode(meta), room
 
 
-def download(rid, master, folder, into=None):
-    """Download and decrypt everything in the room into folder.
+def download(rid, master, folder, into=None, raw=False):
+    """Download and decrypt everything in the room into folder. Returns the sender's note, if
+    any, which is only kept as a file if raw.
     Given the open file into, write the room's only file there instead."""
-    auth, info, room = open_room(rid, master)
+    auth, torrent, room = open_room(rid, master)
+    info = torrent[b"info"]
+    note = torrent.get(b"comment", b"").decode(errors="replace")
+    if len(note) > NOTE_MAX or clean_note(note) != note:
+        note = ""  # not made by wh
     if b"files" in info:
         files = [([safe_part(p) for p in f[b"path"]], f[b"length"]) for f in info[b"files"]]
     else:
@@ -1133,15 +1234,17 @@ def download(rid, master, folder, into=None):
     elif len(files) == 1 and files[0][0][-1].endswith(".parts.txt"):
         step("getting the list of parts…")
     else:
-        rows = listing([("/".join(parts), human(n)) for parts, n in files])
-        if len(files) > 1:
+        # the note comes first, as a file for those who use a browser
+        shown = files[1:] if note and len(files) > 1 else files
+        rows = note_rows(note) + listing([("/".join(parts), human(n)) for parts, n in shown])
+        if len(shown) > 1:
             rows.append(("Size", human(total)))
         if room.get("expiresAtTimestampMs"):
             rows.append(("Expires", expiry(room["expiresAtTimestampMs"] / 1000)))
         left = room.get("remainingDownloads")
         if isinstance(left, int):
             rows.append(("Downloads", f"{max(left - 1, 0)} left after this one"))
-        box("Receiving", rows)
+        box("Receiving", rows, room_link(rid, master))
     detail(f"{plural(count, 'piece')} of up to {human(plen)}")
     b2 = request(f"{API}/room/{rid}/b2/auth-download", "POST", headers=auth)
 
@@ -1181,6 +1284,14 @@ def download(rid, master, folder, into=None):
                     ece_decrypt(read, n, master, out)
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
+    if note and len(files) > 1 and not raw:
+        path = os.path.join(folder, *files[0][0])
+        if os.path.getsize(path) < 5000:
+            with open(path, "rb") as f:
+                same = f.read() == note_file(note)
+            if same:
+                os.remove(path)  # it has been shown
+    return note
 
 
 def gpg_kind(path):
@@ -1213,10 +1324,8 @@ def decrypt(path, target, kind):
             return subprocess.run(cmd + ["--decrypt", path]).returncode == 0
     while True:
         try:
-            with Screen.paused():
-                pw = getpass.getpass(f"password for {name} (empty to skip): ")
+            pw = Screen.prompt(f"password for {name} (empty to skip): ", hidden=True)
         except (EOFError, KeyboardInterrupt):
-            log()
             return False
         if not pw:
             return False
@@ -1368,7 +1477,7 @@ def place(path, folder):
     return name
 
 
-def join_parts(index, folder):
+def join_parts(index, folder, link, note=""):
     """Download the parts listed in index into one file in folder. Returns its path.
     Parts that an earlier try finished are kept."""
     name, parts = index
@@ -1380,7 +1489,8 @@ def join_parts(index, folder):
         have = f.seek(0, os.SEEK_END)
         if total - have > shutil.disk_usage(folder).free:
             sys.exit(f"wh: not enough disk space here for {human(total)}")
-        box("Receiving", [("File", f"{name}  ({human(total)})"), ("Parts", str(len(parts)))])
+        box("Receiving", note_rows(note) + [("File", f"{name}  ({human(total)})"),
+                                            ("Parts", str(len(parts)))], link)
         end = 0
         for i, (n, link) in enumerate(parts, 1):
             start, end = end, end + n
@@ -1419,8 +1529,9 @@ def receive(rid, master, raw=False, into=None):
             os.mkdir(got)
             try:
                 index = parse_index(saved_index) if os.path.exists(saved_index) else None
+                note = ""
                 if not index:
-                    download(rid, master, got)
+                    note = download(rid, master, got, raw=raw)
                     names = os.listdir(got)
                     only = os.path.join(got, names[0]) if len(names) == 1 else None
                     if only and os.path.isfile(only):
@@ -1429,7 +1540,8 @@ def receive(rid, master, raw=False, into=None):
                         os.makedirs(partial, exist_ok=True)
                         os.replace(only, saved_index)
                 if index:
-                    finish(join_parts(index, partial), tmp, raw)
+                    finish(join_parts(index, partial, room_link(rid, master), note),
+                           tmp, raw)
                     shutil.rmtree(partial)
                     return
             except InvalidTag:
@@ -1486,13 +1598,13 @@ def ask_password():
     if not shutil.which("gpg"):
         sys.exit("wh: --password needs gpg")
     try:
-        pw = getpass.getpass("password: ")
+        pw = Screen.prompt("password: ", hidden=True)
         if not pw:
             sys.exit("wh: empty password")
-        if getpass.getpass("repeat password: ") != pw:
+        if Screen.prompt("repeat password: ", hidden=True) != pw:
             sys.exit("wh: passwords don't match")
     except (EOFError, KeyboardInterrupt):
-        sys.exit("\nwh: cancelled")
+        sys.exit("wh: cancelled")
     return pw
 
 
@@ -1634,6 +1746,8 @@ def main():
                     help="encrypt the tar or zip with a password (you are prompted for it)")
     ap.add_argument("-e", "--expire", choices=EXPIRE, help="link lifetime (server default if omitted)")
     ap.add_argument("-l", "--limit", type=int, choices=sorted(LIMITS), help="max downloads")
+    ap.add_argument("-m", "--note", metavar="TEXT",
+                    help="a note for the recipient, shown when they receive")
     ap.add_argument("-c", "--copy-command", action="store_true",
                     help="copy the wh command for the recipient instead of the link")
     ap.add_argument("--no-copy", action="store_true", help="don't touch the clipboard")
@@ -1666,8 +1780,8 @@ def main():
         ap.error("give one link on its own to receive")
     if (link or not a.paths) and (a.name is not None or a.password or a.expire
                                   or a.limit or a.split or a.zip or a.as_is
-                                  or a.copy_command):
-        ap.error("-n, -z, -a, -p, -e, -l, -c and --split only apply when sending files or folders")
+                                  or a.copy_command or a.note):
+        ap.error("-n, -z, -a, -p, -e, -l, -m, -c and --split only apply when sending files or folders")
     if a.dir is not None:
         if a.paths and not link:
             ap.error("-d only applies when receiving")
@@ -1675,6 +1789,7 @@ def main():
         if not a.dir or os.path.lexists(a.dir) and not os.path.isdir(a.dir):
             ap.error(f"not a folder: {a.dir!r}")
     if not a.paths:
+        Screen.start(outward=True)
         link = parse_link(ask("paste a wormhole.app link: "))
         if not link:
             sys.exit("wh: that isn't a wormhole.app link")
@@ -1704,13 +1819,16 @@ def main():
         name = first + ext
     else:
         name = time.strftime("wormhole-%Y%m%d-%H%M%S") + ext
+    note = clean_note(a.note or "")
+    if len(note) > NOTE_MAX:
+        ap.error(f"the note is {len(note)} characters long, the most is {NOTE_MAX}")
+    Screen.start(room=25 + len(note_rows(note)))
     password = ask_password() if a.password else None
     if password:
         name += ".gpg"
 
     # /tmp is often kept in memory, which is no place for a big tar
     on_disk = "/var/tmp" if "TMPDIR" not in os.environ and os.access("/var/tmp", os.W_OK) else None
-    Screen.start()
     with tempfile.TemporaryDirectory(prefix="wh-", dir=on_disk) as tmp:
         files, split = None, False
         if len(sources) == 1 and os.path.isfile(sources[0]) and a.name is None \
@@ -1734,13 +1852,13 @@ def main():
                          f"{human(MAX_CLOUD)}. Leave out -a, so wh can pack and split it")
         else:
             size = os.path.getsize(target)
-            split = needs_split(size)
+            split = needs_split(size + (5000 if note else 0))
             if split and not a.split and not choose_split(name, size):
                 return use_website(sources, target if password else None)
 
         def share(url, info):
             command = f"wh {link_code(url)}"
-            rows = listing(describe(sources))
+            rows = note_rows(note) + listing(describe(sources))
             shown = safe_part(os.fsencode(name))
             if files:
                 rows.append(("Sent as", f"separate files  ({human(size)})"))
@@ -1777,11 +1895,22 @@ def main():
                     log(f"  press {style('c', BOLD, CYAN)} to copy the command, or "
                         f"{style('l', BOLD, CYAN)} for the link")
 
-        options = {"lifetime": EXPIRE.get(a.expire), "max_downloads": a.limit, "on_ready": share}
+        options = {"lifetime": EXPIRE.get(a.expire), "max_downloads": a.limit, "on_ready": share,
+                   "note": note}
         if split:
             upload_split(target, name, **options)
         else:
-            upload(target, name, files=files, **options)
+            sending = files  # share() still needs to know how it was without the note
+            if note:  # for those who use a browser
+                sending = files or [(target, name)]
+                taken = {n.split("/")[0].lower() for _, n in sending}
+                title = next(t for t in ["note.txt", *(f"note-{i}.txt" for i in range(2, 10**6))]
+                             if t not in taken)
+                path = os.path.join(tmp, ".note")
+                with open(path, "wb") as f:
+                    f.write(note_file(note))
+                sending = [(path, title), *sending]
+            upload(target, name, files=sending, **options)
     done("upload done")
 
     if split:
