@@ -158,6 +158,12 @@ total:
 keep back would be sent, so `wh` asks before going on. Where it can't ask, as in a script, it stops
 without sending anything.
 
+When a folder you send has files that often hold passwords or keys, such as `.env`, `*.pem`,
+`*.key`, `id_ed25519`, `.npmrc` or `.aws/credentials`, `wh` names them and shows the `-x` options
+that would leave them out. It doesn't stop for this: press Ctrl-C to cancel, which also deletes
+what was uploaded so far. Examples like `.env.example` aren't counted, and neither are files you
+name yourself.
+
 ### Piping data in
 
 With `-`, `wh` sends whatever is piped into it as one file:

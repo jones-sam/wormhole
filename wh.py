@@ -3168,6 +3168,59 @@ def show_left_out(sources):
     return tuple(total)
 
 
+# names of files that often hold passwords, tokens or keys, matched without regard to case
+SECRETS = [".env", ".env.*", ".envrc", ".netrc", "_netrc", ".npmrc", ".pypirc", ".pgpass",
+           ".git-credentials", ".htpasswd", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+           "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.kdbx", "*.tfstate",
+           "*.tfstate.backup", "*.tfvars", "credentials.json", "secrets.json", "secrets.yml",
+           "secrets.yaml", ".aws/credentials", ".kube/config", ".docker/config.json"]
+NOT_SECRET = re.compile(r"\.env\.(example|sample|template|dist|defaults?)", re.I)
+
+
+def secret_pattern(name):
+    """The pattern in SECRETS that name, with the folders it is in, matches, or None."""
+    lower = name.lower()
+    if NOT_SECRET.fullmatch(lower.rpartition("/")[2]):
+        return None
+    for pattern in SECRETS:
+        if fnmatch.fnmatchcase(lower if "/" in pattern else lower.rpartition("/")[2], pattern) \
+                or "/" in pattern and lower.endswith("/" + pattern):
+            return pattern
+    return None
+
+
+def warn_secrets(sources):
+    """Warn about files in the folders being sent that look like they hold passwords or keys.
+    Files named on the command line are meant to be sent, so they aren't checked."""
+    found = []  # (name, what -x would leave it out with)
+    for src in sources:
+        if not os.path.isdir(src):
+            continue
+        parent = os.path.dirname(src)
+        for folder, dirs, files in tree(src):
+            dirs.sort()
+            for f in sorted(files):
+                name = os.path.relpath(os.path.join(folder, f), parent).replace(os.sep, "/")
+                pattern = secret_pattern(name)
+                if pattern:
+                    within = name.partition("/")[2]
+                    found.append((name, pattern if "*" in pattern else
+                                  within if "/" in pattern else f))
+    if not found:
+        return
+    names = [shown_path(name) for name, _ in found]
+    shown = ", ".join(names[:3]) + (f" and {len(names) - 3:,} more"
+                                    if len(names) > 3 and not VERBOSE else "")
+    options = " ".join(f"-x {shlex.quote(x)}" for x in dict.fromkeys(x for _, x in found))
+    warn(("this may hold" if len(found) == 1 else "these may hold")
+         + f" passwords or keys: {shown}")
+    if VERBOSE and len(names) > 3:
+        for name in names[3:]:
+            detail(f"may hold secrets: {name}")
+    log(f"  to send without {'it' if len(found) == 1 else 'them'}, stop with Ctrl-C and add:  "
+        f"{options}")
+
+
 def everything(src):
     """(path, name with folders) of src and all that is in it."""
     def fail(e):
@@ -3521,6 +3574,7 @@ def main():
         dropped = show_left_out(sources)
         if not any(True for _ in contents(sources)):
             sys.exit("wh: that leaves no files to send")
+    warn_secrets(sources)
     as_zip = a.zip or (a.name or "").lower().endswith(".zip")
     ext = ".zip" if as_zip else ".tar.gz"
     if piped:
