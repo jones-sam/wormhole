@@ -128,7 +128,8 @@ them one by one. Folders are kept, but not empty ones, file dates or permissions
 combined with a password or split.
 
 With `-z` and `-a`, links are replaced by the files they point to, and links to folders are
-left out.
+left out. `wh` warns you when a link points outside what you are sending, because then a file from
+somewhere else on your computer goes along.
 
 ### Leaving things out
 
@@ -144,6 +145,18 @@ middle is a path inside the folder you send, and there `*` also matches further 
 
 `--gitignore` needs `git`, and the folder has to be in a git repository. Files that git doesn't know
 yet are sent, unless they are ignored. Empty folders are left out.
+
+Before anything is packed, `wh` shows what each pattern leaves out, and the link's box shows the
+total:
+
+```
+• -x node_modules leaves out project/node_modules/  (1,204 files, 48.3 MB)
+• -x '*.log' leaves out 3 files (2.1 KB): project/debug.log, project/src/a.log, project/src/b.log
+```
+
+`-v` lists every name. A pattern that leaves nothing out may be misspelt, and then what you meant to
+keep back would be sent, so `wh` asks before going on. Where it can't ask, as in a script, it stops
+without sending anything.
 
 ### Piping data in
 

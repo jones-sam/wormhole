@@ -182,6 +182,11 @@ def detail(text):
         log(style(f"  {text}", DIM))
 
 
+def shown_path(name):
+    """A path, made safe to print: what isn't printable becomes ?."""
+    return "".join(c if c.isprintable() else "?" for c in name)
+
+
 def detail_path(name):
     """Name a file being packed or unpacked, like tar -v does."""
     if VERBOSE:
@@ -3022,18 +3027,29 @@ def ask_password():
     return pw
 
 
-def excluded(name, is_dir):
-    """Whether a pattern given with -x matches name, which starts with the folder being sent."""
+def exclusion(name, is_dir):
+    """The pattern given with -x that matches name, which starts with the folder being sent."""
     within = name.partition("/")[2]
-    for pattern in EXCLUDE:
-        if pattern.endswith("/") and not is_dir:
+    for given in EXCLUDE:
+        if given.endswith("/") and not is_dir:
             continue
-        pattern = pattern.removeprefix("./").rstrip("/")
+        pattern = given.removeprefix("./").rstrip("/")
         # with a folder in it, it can begin at the folder being sent or inside it
         names = (name, within) if "/" in pattern else (name.rpartition("/")[2],)
         if any(fnmatch.fnmatch(n, pattern.removeprefix("/")) for n in names):
-            return True
-    return False
+            return given
+    return None
+
+
+def reason(path, src, is_dir):
+    """Why path, in the folder src that is being sent, is left out: "-x PATTERN", "--gitignore",
+    or None if it isn't."""
+    pattern = exclusion(os.path.relpath(path, os.path.dirname(src)).replace(os.sep, "/"), is_dir)
+    if pattern is not None:
+        return f"-x {shlex.quote(pattern)}"
+    if GITIGNORE and path not in git_files(src):
+        return "--gitignore"
+    return None
 
 
 @functools.cache
@@ -3060,11 +3076,8 @@ def git_files(top):
 
 def tree(src, onerror=None):
     """os.walk(src), without what -x and --gitignore leave out."""
-    parent = os.path.dirname(src)
-
     def keep(path, is_dir):
-        return not (excluded(os.path.relpath(path, parent).replace(os.sep, "/"), is_dir)
-                    or GITIGNORE and path not in git_files(src))
+        return not reason(path, src, is_dir)
 
     for folder, dirs, files in os.walk(src, onerror=onerror):
         if EXCLUDE or GITIGNORE:
@@ -3072,6 +3085,87 @@ def tree(src, onerror=None):
             dirs[:] = [n for n, path in paths if keep(path, not os.path.islink(path))]
             files = [n for n in files if keep(os.path.join(folder, n), False)]
         yield folder, dirs, files
+
+
+def files_in(path):
+    """(how many files, their size) in the folder path, all of them."""
+    count = size = 0
+    for folder, _, files in os.walk(path):
+        for f in files:
+            count += 1
+            try:
+                size += os.lstat(os.path.join(folder, f)).st_size
+            except OSError:
+                pass  # gone already
+    return count, size
+
+
+def left_out(sources):
+    """{reason: [(name, files, size)]} for what -x and --gitignore leave out of sources. A folder
+    is named once, with a / at the end, and the files in it are counted."""
+    found = {}
+    for src in sources:
+        if not os.path.isdir(src):
+            continue
+        for folder, dirs, files in os.walk(src):
+            dirs.sort()
+            skipped = set()
+            for n, is_dir in [(n, not os.path.islink(os.path.join(folder, n))) for n in dirs] \
+                    + [(n, False) for n in sorted(files)]:
+                path = os.path.join(folder, n)
+                why = reason(path, src, is_dir)
+                if not why:
+                    continue
+                if is_dir:
+                    skipped.add(n)
+                    count, size = files_in(path)
+                else:
+                    try:
+                        count, size = 1, os.lstat(path).st_size
+                    except OSError:
+                        continue  # gone already
+                name = os.path.relpath(path, os.path.dirname(src)).replace(os.sep, "/") \
+                    + ("/" if is_dir else "")
+                found.setdefault(why, []).append((name, count, size))
+            dirs[:] = [n for n in dirs if n not in skipped]
+    return found
+
+
+def show_left_out(sources):
+    """Say what -x and --gitignore leave out, before anything is sent. A pattern that leaves
+    nothing out may have a typo in it, so then ask first. The (files, size) left out."""
+    found = left_out(sources)
+    reasons = [f"-x {shlex.quote(p)}" for p in dict.fromkeys(EXCLUDE)]
+    total = [0, 0]
+    for why in reasons + ["--gitignore"] * GITIGNORE:
+        items = found.get(why)
+        if not items:
+            if why == "--gitignore":
+                step("--gitignore: git ignores nothing in there")
+            continue
+        count, size = sum(i[1] for i in items), sum(i[2] for i in items)
+        total[0] += count
+        total[1] += size
+        names = [shown_path(name) for name, _, _ in items]
+        if len(items) == 1:
+            what = f"{names[0]}  ({plural(count, 'file')}, {human(size)})" \
+                if names[0].endswith("/") else f"{names[0]}  ({human(size)})"
+        else:
+            what = f"{plural(count, 'file')} ({human(size)}): " + ", ".join(names[:3]) \
+                + (f" and {len(names) - 3:,} more" if len(names) > 3 and not VERBOSE else "")
+        step(f"{why} leaves out {what}")
+        if VERBOSE and len(names) > 3:
+            for name in names[3:]:
+                detail(f"left out {name}")
+    missed = [why for why in reasons if why not in found]
+    if missed:
+        warn(f"{' and '.join(missed)} {'leaves' if len(missed) == 1 else 'leave'} nothing out. "
+             "Check the spelling, or what you meant may be sent")
+        if not sys.stdin.isatty():
+            sys.exit("wh: nothing uploaded. Correct it, or leave it out")
+        if ask("send anyway? [y/N] ").lower() not in ("y", "yes"):
+            sys.exit("wh: cancelled, nothing uploaded")
+    return tuple(total)
 
 
 def everything(src):
@@ -3092,7 +3186,18 @@ def walk(sources):
     """Everything in sources that a zip can have. Links are replaced by the file they point to,
     because not every system has them."""
     for src in sources:
+        top = os.path.realpath(src)
         for path, name in everything(src):
+            if os.path.isfile(path) and os.path.islink(path) and os.path.isdir(src):
+                target = os.path.realpath(path)
+                try:
+                    inside = os.path.commonpath([target, top]) == top
+                except ValueError:  # on another drive
+                    inside = False
+                if not inside:  # it could be anything, like a key
+                    warn(f"{shown_path(name.replace(os.sep, '/'))} is a link to "
+                         f"{shown_path(target.replace(os.sep, '/'))}, outside what you are sending. "
+                         "That file is sent in its place")
             if os.path.isfile(path) or os.path.isdir(path) and not os.path.islink(path):
                 yield path, name.replace(os.sep, "/")
             else:
@@ -3407,11 +3512,13 @@ def main():
         a.paths = [m for p in a.paths
                    for m in (not os.path.exists(p) and sorted(glob.glob(p)) or [p])]
     sources = [] if piped else resolve_sources(a.paths)
+    dropped = None  # (files, size) that -x and --gitignore leave out
     if a.exclude or a.gitignore:
         if not any(map(os.path.isdir, sources)):
             ap.error("-x and --gitignore leave things out of folders, and there is none here")
         if not all(pattern.strip("/") for pattern in a.exclude):
             ap.error("-x needs the name of what to leave out")
+        dropped = show_left_out(sources)
         if not any(True for _ in contents(sources)):
             sys.exit("wh: that leaves no files to send")
     as_zip = a.zip or (a.name or "").lower().endswith(".zip")
@@ -3483,6 +3590,8 @@ def main():
             rows = note_rows(note) + listing([(piped_name, human(piped_size))] if piped
                                              else describe(sources))
             shown = safe_part(os.fsencode(name))
+            if dropped and dropped[0]:
+                rows.append(("Left out", f"{plural(dropped[0], 'file')}, {human(dropped[1])}"))
             if files:
                 rows.append(("Sent as", f"separate files  ({human(size)})"))
             elif password or not piped and target != sources[0]:
