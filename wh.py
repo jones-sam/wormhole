@@ -1893,6 +1893,8 @@ wh can split it into {count} parts. You still share one link, but the recipient 
 wh too: {REPO}
 Without it they would have to download {count} files and join them by hand.
 """)
+    if not sys.stdin.isatty():  # no point showing choices that can't be made
+        sys.exit("wh: nothing uploaded. Add --split to split without being asked")
     log(f"  {style('1', BOLD, CYAN)}  split it: the recipient has wh, or will install it")
     if size <= SITE_MAX:
         log(f"  {style('2', BOLD, CYAN)}  use the website instead: works for anyone, but you have to keep the page")
@@ -1900,8 +1902,6 @@ Without it they would have to download {count} files and join them by hand.
     else:
         log(f"     (the website is no alternative here, its limit is {human(SITE_MAX)})")
     log(f"  {style('q', BOLD, CYAN)}  cancel\n")
-    if not sys.stdin.isatty():
-        sys.exit("wh: nothing uploaded. Add --split to split without being asked")
     while True:
         answer = ask("choose: ").lower()
         if answer == "1":
@@ -3423,51 +3423,54 @@ def main():
                     help="files and/or folders to send (more than one are combined into a "
                          "single archive), - to send what is piped in, or one wormhole.app "
                          "link or code to receive")
-    ap.add_argument("-n", "--name", help="name for the tar or zip (the extension is added), or for "
-                                       "what is piped in")
-    ap.add_argument("-z", "--zip", action="store_true", help="make a zip instead of a tar")
-    ap.add_argument("-a", "--as-is", action="store_true",
-                    help="send the files as they are, without a tar or zip")
-    ap.add_argument("-p", "--password", action="store_true",
-                    help="encrypt the tar or zip with a password (you are prompted for it)")
-    ap.add_argument("-x", "--exclude", metavar="PATTERN", action="append", default=[],
-                    help="leave out files and folders with this name, like node_modules or "
-                         "'*.log'; can be repeated")
-    ap.add_argument("--gitignore", action="store_true",
-                    help="leave out what git ignores, and .git itself")
-    ap.add_argument("-e", "--expire", choices=EXPIRE, help="link lifetime (server default if omitted)")
-    ap.add_argument("-l", "--limit", type=int, choices=sorted(LIMITS), help="max downloads")
-    ap.add_argument("-m", "--note", metavar="TEXT",
-                    help="a note for the recipient, shown when they receive")
-    copying = ap.add_mutually_exclusive_group()
+    send = ap.add_argument_group("sending")
+    send.add_argument("-n", "--name", help="name for the tar or zip (the extension is added), or for "
+                                         "what is piped in")
+    send.add_argument("-z", "--zip", action="store_true", help="make a zip instead of a tar")
+    send.add_argument("-a", "--as-is", action="store_true",
+                      help="send the files as they are, without a tar or zip")
+    send.add_argument("-p", "--password", action="store_true",
+                      help="encrypt the tar or zip with a password (you are prompted for it)")
+    send.add_argument("-x", "--exclude", metavar="PATTERN", action="append", default=[],
+                      help="leave out files and folders with this name, like node_modules or "
+                           "'*.log'; can be repeated")
+    send.add_argument("--gitignore", action="store_true",
+                      help="leave out what git ignores, and .git itself")
+    send.add_argument("-e", "--expire", choices=EXPIRE, help="link lifetime (server default if omitted)")
+    send.add_argument("-l", "--limit", type=int, choices=sorted(LIMITS), help="max downloads")
+    send.add_argument("-m", "--note", metavar="TEXT",
+                      help="a note for the recipient, shown when they receive")
+    copying = send.add_mutually_exclusive_group()
     copying.add_argument("-c", "--copy-command", action="store_true",
                          help="copy the wh command for the recipient as soon as it is there")
     copying.add_argument("-u", "--copy-url", action="store_true",
                          help="copy the link as soon as it is there")
-    ap.add_argument("--qr", action="store_true", help="show the link as a QR code")
-    ap.add_argument("--list", action="store_true",
-                    help="list the links sent from this computer that haven't expired")
-    ap.add_argument("--delete", metavar="LINK", nargs="+", default=[],
-                    help="delete links, given as a link, a code, or a room from --list")
-    ap.add_argument("--change", metavar="LINK",
-                    help="change the lifetime (-e) or the download limit (-l) of a link sent from "
-                         "this computer")
+    send.add_argument("--qr", action="store_true", help="show the link as a QR code")
+    send.add_argument("--split", action="store_true",
+                      help=f"split anything over {human(MAX_CLOUD)} without asking; the recipient "
+                           "then needs wh too")
+    get = ap.add_argument_group("receiving")
+    get.add_argument("-d", "--dir", metavar="FOLDER",
+                     help="the folder to save into (default: the current one); "
+                          "created if it doesn't exist")
+    get.add_argument("-o", "--output", metavar="-",
+                     help="write the file to stdout, for another command to read")
+    get.add_argument("--info", action="store_true",
+                     help="show what is behind a link, without downloading it")
+    get.add_argument("--raw", action="store_true",
+                     help="save files as they are: no decrypting or unpacking")
+    sent = ap.add_argument_group("links you have sent")
+    sent.add_argument("--list", action="store_true",
+                      help="list the links sent from this computer that haven't expired")
+    sent.add_argument("--delete", metavar="LINK", nargs="+", default=[],
+                      help="delete links, given as a link, a code, or a room from --list")
+    sent.add_argument("--change", metavar="LINK",
+                      help="change the lifetime (-e) or the download limit (-l) of a link sent from "
+                           "this computer")
     ap.add_argument("--no-animation", action="store_true", help="only show the progress bar")
-    ap.add_argument("-d", "--dir", metavar="FOLDER",
-                    help="when receiving, the folder to save into (default: the current one); "
-                         "created if it doesn't exist")
-    ap.add_argument("-o", "--output", metavar="-",
-                    help="when receiving, write the file to stdout, for another command to read")
-    ap.add_argument("--info", action="store_true",
-                    help="show what is behind a link, without downloading it")
-    ap.add_argument("--raw", action="store_true",
-                    help="when receiving, save files as they are: no decrypting or unpacking")
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="also show requests, commands, the files being packed or unpacked "
                          "and other details")
-    ap.add_argument("--split", action="store_true",
-                    help=f"split anything over {human(MAX_CLOUD)} without asking; the recipient "
-                         "then needs wh too")
     a = ap.parse_args()
     global VERBOSE, ANIMATE, EXCLUDE, GITIGNORE
     VERBOSE, EXCLUDE, GITIGNORE = a.verbose, a.exclude, a.gitignore
@@ -3497,12 +3500,15 @@ def main():
     elif any(LINK.fullmatch(p) or CODE.fullmatch(p) and not os.path.lexists(p)
              for p in a.paths):
         ap.error("give one link on its own to receive")
-    if (link or not a.paths) and (a.name is not None or a.password or a.expire
-                                  or a.limit or a.split or a.zip or a.as_is
-                                  or a.copy_command or a.copy_url or a.note
-                                  or a.exclude or a.gitignore or a.qr):
-        ap.error("-n, -z, -a, -p, -x, -e, -l, -m, -c, -u, --gitignore, --qr and --split only apply "
-                 "when sending files or folders")
+    given = [flag for flag, value in (
+        ("-n", a.name is not None), ("-z", a.zip), ("-a", a.as_is), ("-p", a.password),
+        ("-x", a.exclude), ("--gitignore", a.gitignore), ("-e", a.expire), ("-l", a.limit),
+        ("-m", a.note), ("-c", a.copy_command), ("-u", a.copy_url), ("--qr", a.qr),
+        ("--split", a.split)) if value]
+    if (link or not a.paths) and given:  # name only those that were given
+        ap.error(" and ".join([", ".join(given[:-1]), given[-1]] if given[1:] else given)
+                 + (" only apply" if given[1:] else " only applies")
+                 + " when sending files or folders")
     if a.dir is not None:
         if a.paths and not link:
             ap.error("-d only applies when receiving")
@@ -3678,16 +3684,25 @@ def main():
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             if not split:
                 step("you can share it now, but keep this running until the upload is done")
-                if Screen.active and Screen.active.keys.thread:
-                    actions = {"q": lambda: show_qr(url)}
-                    hint = f"{style('q', BOLD, CYAN)} for a QR code"
+                keys = Screen.active and Screen.active.keys
+                if keys and keys.thread:
+                    actions, hints = {}, []
                     if clipboard_command():
                         actions |= {"c": lambda: copy(command, "command"),
                                     "l": lambda: copy(url, "link")}
-                        hint = (f"{style('c', BOLD, CYAN)} to copy the command, "
-                                f"{style('l', BOLD, CYAN)} for the link, or {hint}")
-                    Screen.active.keys.actions = actions
-                    log(f"  press {hint}")
+                        hints += [f"{style('c', BOLD, CYAN)} to copy the command",
+                                  f"{style('l', BOLD, CYAN)} for the link"]
+                    if not a.qr:  # with --qr it is already there
+                        def qr():
+                            actions.pop("q", None)  # once is enough
+                            show_qr(url)
+                        actions["q"] = qr
+                        hints.append(f"{style('q', BOLD, CYAN)} for a QR code")
+                    keys.actions = actions
+                    if hints:
+                        if len(hints) > 1:
+                            hints[-1] = "or " + hints[-1]
+                        log("  press " + (", " if len(hints) > 2 else " ").join(hints))
 
         options = {"lifetime": EXPIRE.get(a.expire), "max_downloads": a.limit, "on_ready": share,
                    "note": sent_note}
