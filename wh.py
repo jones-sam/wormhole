@@ -10,9 +10,9 @@ receive:  wh            (then paste the link)
           wh <code>       (the end of the link, as shown when sending)
           wh '<link>' -o - | <command>
           wh --info '<link>'  (only shows what is behind it)
-after:    wh --list
-          wh --delete '<link>'...
-          wh --change '<link>' [-e 1h|2h|6h|12h|24h] [-l 1|5|10|20|50|100]
+after:    wh --list       (numbered, with the whole link)
+          wh --delete N|'<link>'...
+          wh --change N|'<link>' [-e 1h|2h|6h|12h|24h] [-l 1|5|10|20|50|100]
 needs:    python-cryptography (pacman -S python-cryptography, or pip install cryptography),
           gpg (only for password-protected files); on Linux also tar, wl-clipboard or xclip
 
@@ -1593,7 +1593,8 @@ def upload(path, name, lifetime=None, max_downloads=None, start=0, size=None, on
     rid = room["id"]
     expires = (room.get("expiresAtTimestampMs") or 0) / 1000
     created = expires - room["lifetime"] if expires and room.get("lifetime") else time.time()
-    entry = {"room": rid, "token": b64(base64.b64decode(room["writerToken"])), "name": name,
+    entry = {"room": rid, "key": b64url(master),
+             "token": b64(base64.b64decode(room["writerToken"])), "name": name,
              "size": size, "created": created, "expires": expires or created + EXPIRE["24h"],
              "done": False, "group": None, "part": 0, **(known or {})}
     remember(entry)  # now, so it can also be deleted if wh doesn't get to do that
@@ -1686,7 +1687,7 @@ def upload(path, name, lifetime=None, max_downloads=None, start=0, size=None, on
 # ---------- links sent from here ----------
 
 # One small file for each link, until it expires, so that it can be listed, changed and deleted.
-# They don't have the key: with them links can be managed, but files can't be opened.
+# They have the key too, so that --list can show the whole link again: only this user can read them.
 
 def links_folder():
     base = os.environ.get("LOCALAPPDATA") if WINDOWS else os.environ.get("XDG_STATE_HOME")
@@ -1732,8 +1733,9 @@ def sent_links():
             if entry["expires"] < time.time():
                 os.remove(path)
             else:
-                entries.append({key: entry[key] for key in (
-                    "room", "token", "name", "size", "created", "expires", "done", "group", "part")})
+                entries.append({"key": entry.get("key"), **{key: entry[key] for key in (
+                    "room", "token", "name", "size", "created", "expires", "done", "group",
+                    "part")}})  # links sent with older versions of wh have no key
         except (OSError, ValueError, KeyError, TypeError):
             pass  # another wh just removed it, or it isn't ours
     return sorted(entries, key=lambda entry: entry["created"])
@@ -1754,30 +1756,51 @@ def shown_name(entry):
     return safe_part(os.fsencode(entry["name"]))
 
 
-def list_links():
-    entries, seen, rows = sent_links(), set(), []
+def uploads(entries):
+    """One entry for each upload, oldest first, in the order --list numbers them. For a split
+    upload it is the index, or one of the parts if it broke off before the index was sent."""
+    seen, firsts = set(), []
     for entry in entries:
         if entry["group"] in seen:
             continue
         if entry["group"]:
             seen.add(entry["group"])
-        group = same_upload(entry, entries)
-        first = group[0]  # for a split upload that broke off this is one of the parts
-        expires = min(e["expires"] for e in group)
-        rows.append((first["room"], shown_name(first), human(first["size"]),
-                     f"expires {expiry(expires)}"
-                     + ("" if first["done"] and not first["part"] else ", not fully uploaded")))
+        firsts.append(same_upload(entry, entries)[0])
+    return firsts
+
+
+def list_links():
+    entries, rows = sent_links(), []
+    for number, first in enumerate(uploads(entries), 1):
+        expires = min(e["expires"] for e in same_upload(first, entries))
+        whole = first["done"] and not first["part"]
+        rows.append((f"{number}", shown_name(first), human(first["size"]),
+                     f"expires {expiry(expires)}" + ("" if whole else ", not fully uploaded"),
+                     room_link(first["room"], base64.urlsafe_b64decode(first["key"] + "=="))
+                     if first["key"] and whole else first["room"]))
     if not rows:
-        log("no links sent from here that still work")
+        return log("no links sent from here that still work")
     widths = [max(map(cells, column)) for column in zip(*rows)]
-    for row in rows:
-        print("  ".join(text + " " * (width - cells(text))
-                        for text, width in zip(row, widths)).rstrip())
+    for number, *middle, last in rows:
+        print("  ".join([style(number.rjust(widths[0]), BOLD, CYAN)]
+                        + [text + " " * (width - cells(text))
+                           for text, width in zip(middle, widths[1:])] + [last]))
+    sys.stdout.flush()
+    log(f"\nto delete or change one: wh --delete {style('N', BOLD, CYAN)}, "
+        f"wh --change {style('N', BOLD, CYAN)} -e 1h")
 
 
 def find_link(text, entries):
-    """(room id, key or None, what is known about it or None) for a link, code or room id."""
+    """(room id, key or None, what is known about it or None) for a link, code, room id or
+    a number from --list."""
     text = text.strip().strip("<>\"'")
+    if re.fullmatch(r"\d{1,4}", text):  # room ids are longer
+        firsts = uploads(entries)
+        if not 1 <= int(text) <= len(firsts):
+            sys.exit(f"wh: there is no {text} in --list" + (
+                f", it goes up to {len(firsts)}" if firsts else ", it is empty"))
+        entry = firsts[int(text) - 1]
+        return entry["room"], None, entry
     if not ROOM.fullmatch(text):
         link = parse_link(text)
         if not link:
@@ -3461,12 +3484,12 @@ def main():
                      help="save files as they are: no decrypting or unpacking")
     sent = ap.add_argument_group("links you have sent")
     sent.add_argument("--list", action="store_true",
-                      help="list the links sent from this computer that haven't expired")
+                      help="list the links sent from this computer that haven't expired, numbered")
     sent.add_argument("--delete", metavar="LINK", nargs="+", default=[],
-                      help="delete links, given as a link, a code, or a room from --list")
+                      help="delete links, given as a number or a room from --list, a link or a code")
     sent.add_argument("--change", metavar="LINK",
                       help="change the lifetime (-e) or the download limit (-l) of a link sent from "
-                           "this computer")
+                           "this computer, given like for --delete")
     ap.add_argument("--no-animation", action="store_true", help="only show the progress bar")
     ap.add_argument("-v", "--verbose", action="store_true",
                     help="also show requests, commands, the files being packed or unpacked "

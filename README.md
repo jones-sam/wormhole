@@ -195,14 +195,17 @@ same password for the files. In a browser it is then a `note.txt.gpg`, which `gp
 ## Links you have sent
 
 ```sh
-wh --list                           # the links that haven't expired
-wh --delete 9oZlzn                  # take one back, so nobody can download it any more
-wh --change 9oZlzn -e 1h            # expire 1 hour after it was sent
-wh --change 9oZlzn -l 5             # allow 5 downloads in all
+wh --list                           # the links that haven't expired, numbered
+wh --delete 2                       # take one back, so nobody can download it any more
+wh --change 2 -e 1h                 # expire 1 hour after it was sent
+wh --change 2 -l 5                  # allow 5 downloads in all
 ```
 
-`--delete` and `--change` take the link, the code that `wh` showed when sending, or just the first
-part of it, as `--list` does. Split files are handled as one, with all their parts.
+`--list` shows the whole link again, so you can still share it if you've lost it. The numbers in
+front go from oldest to newest, and they move up when a link is deleted or expires, so check
+`--list` again before using one later. `--delete` and `--change` also take the link itself, the
+code that `wh` showed when sending, or just the room (the part before the `#`). Split files are
+handled as one, with all their parts.
 
 The new lifetime counts from when you sent the link, not from now, and the new limit includes
 downloads that were already used. If that means the link ends right away, `wh` asks first.
@@ -212,9 +215,10 @@ also works for links that weren't sent from your computer. Changing them doesn't
 
 For this, `wh` keeps a small file for each link in `~/.local/state/wh/links` (on Windows in
 `%LOCALAPPDATA%\wh\links`), which only you can read. It has the room, the name and size of what
-you sent, when it expires, and the token that Wormhole gives the sender. It doesn't have the key or
-the password, so it can't be used to open the files, and `--list` can't show the full link again.
-Files for expired links are removed the next time you run `wh`.
+you sent, when it expires, the token that Wormhole gives the sender, and the key from the link. So
+like the link itself, it is enough to download the files until they expire, unless they were sent
+with a password, which isn't kept. Links sent with older versions of `wh` have no key there, and
+`--list` shows only their room. Files for expired links are removed the next time you run `wh`.
 
 ## Receive
 
