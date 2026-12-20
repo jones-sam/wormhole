@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """wh: send and receive files and folders through wormhole.app, end-to-end encrypted.
 
-send:     wh <folder-or-file>... [-n NAME] [-z] [-a] [-p] [-e 1h|2h|6h|12h|24h]
+send:     wh <folder-or-file>... [-n NAME] [-z] [-a] [-p] [-e 1|2|6|12|24]
              [-l 1|5|10|20|50|100] [-m NOTE] [-x PATTERN]... [--gitignore] [-c | -u]
              [--qr] [--split] [-v]
           <command> | wh - [-n NAME] [...]
@@ -12,7 +12,7 @@ receive:  wh            (then paste the link)
           wh --info '<link>'  (only shows what is behind it)
 after:    wh --list       (numbered, with the whole link)
           wh --delete N|'<link>'...
-          wh --change N|'<link>' [-e 1h|2h|6h|12h|24h] [-l 1|5|10|20|50|100]
+          wh --change N|'<link>' [-e 1|2|6|12|24] [-l 1|5|10|20|50|100]
 needs:    python-cryptography (pacman -S python-cryptography, or pip install cryptography),
           gpg (only for password-protected files); on Linux also tar, wl-clipboard or xclip
 
@@ -91,7 +91,7 @@ API = os.environ.get("WH_API", "https://wormhole.app/api")
 SITE = "https://wormhole.app"
 BUCKET = "socket-dev-prod"  # the B2 bucket the website uses
 UA = "Wormhole-Client/1.0"
-EXPIRE = {"1h": 3600, "2h": 7200, "6h": 21600, "12h": 43200, "24h": 86400}
+EXPIRE = {hours: hours * 3600 for hours in (1, 2, 6, 12, 24)}  # the only ones Wormhole takes
 LIMITS = {1, 5, 10, 20, 50, 100}
 
 RS = 64 * 1024          # ECE record size
@@ -1262,6 +1262,11 @@ class Keys:
         self.ordinary()
 
 
+def hours(text):
+    """-e takes 6 as well as 6h, as it used to."""
+    return int(text.lower().removesuffix("h"))
+
+
 def b64(b: bytes) -> str:
     return base64.b64encode(b).decode()
 
@@ -1595,7 +1600,7 @@ def upload(path, name, lifetime=None, max_downloads=None, start=0, size=None, on
     created = expires - room["lifetime"] if expires and room.get("lifetime") else time.time()
     entry = {"room": rid, "key": b64url(master),
              "token": b64(base64.b64decode(room["writerToken"])), "name": name,
-             "size": size, "created": created, "expires": expires or created + EXPIRE["24h"],
+             "size": size, "created": created, "expires": expires or created + EXPIRE[24],
              "done": False, "group": None, "part": 0, **(known or {})}
     remember(entry)  # now, so it can also be deleted if wh doesn't get to do that
     auth = writer(entry)
@@ -1777,7 +1782,7 @@ def list_links():
         rows.append((f"{number}", shown_name(first), human(first["size"]),
                      f"expires {expiry(expires)}" + ("" if whole else ", not fully uploaded"),
                      room_link(first["room"], base64.urlsafe_b64decode(first["key"] + "=="))
-                     if first["key"] and whole else first["room"]))
+                     if first["key"] and not first["part"] else first["room"]))
     if not rows:
         return log("no links sent from here that still work")
     widths = [max(map(cells, column)) for column in zip(*rows)]
@@ -1787,7 +1792,7 @@ def list_links():
                            for text, width in zip(middle, widths[1:])] + [last]))
     sys.stdout.flush()
     log(f"\nto delete or change one: wh --delete {style('N', BOLD, CYAN)}, "
-        f"wh --change {style('N', BOLD, CYAN)} -e 1h")
+        f"wh --change {style('N', BOLD, CYAN)} -e 1")
 
 
 def find_link(text, entries):
@@ -2025,7 +2030,7 @@ def upload_split(path, name, lifetime=None, max_downloads=None, on_ready=None, n
     before = os.stat(path)
     size = before.st_size
     count = math.ceil(size / PART)
-    lifetime = lifetime or EXPIRE["24h"]  # the longest there is
+    lifetime = lifetime or EXPIRE[24]  # the longest there is
     expires = time.time() + lifetime      # when the first part goes
     parts = []
     known = {"name": name, "size": size, "group": secrets.token_hex(8)}
@@ -2421,7 +2426,7 @@ class Download:
         self.salts = []
 
     def expires(self):
-        return (self.room.get("expiresAtTimestampMs") or 0) / 1000 or time.time() + EXPIRE["24h"]
+        return (self.room.get("expiresAtTimestampMs") or 0) / 1000 or time.time() + EXPIRE[24]
 
     def matches(self, i, data):
         return hashlib.sha1(data).digest() == self.hashes[i * 20:i * 20 + 20]
@@ -3459,7 +3464,8 @@ def main():
                            "'*.log'; can be repeated")
     send.add_argument("--gitignore", action="store_true",
                       help="leave out what git ignores, and .git itself")
-    send.add_argument("-e", "--expire", choices=EXPIRE, help="link lifetime (server default if omitted)")
+    send.add_argument("-e", "--expire", type=hours, choices=EXPIRE,
+                      help="link lifetime in hours (server default if omitted)")
     send.add_argument("-l", "--limit", type=int, choices=sorted(LIMITS), help="max downloads")
     send.add_argument("-m", "--note", metavar="TEXT",
                       help="a note for the recipient, shown when they receive")

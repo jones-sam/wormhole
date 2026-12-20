@@ -73,7 +73,7 @@ wh photos/ notes.txt -n holiday     # several items in one tar, holiday.tar.gz
 wh photos/ -z                       # a zip instead, photos.zip
 wh *.jpg -a                         # separate files, no tar or zip
 wh photos/ -p                       # also encrypt the tar with a password
-wh photos/ -e 1h -l 5               # expire after 1 hour or 5 downloads
+wh photos/ -e 1 -l 5                # expire after 1 hour or 5 downloads
 wh project/ -x node_modules         # without some files or folders
 pg_dump shop | wh - -n shop.sql     # the output of a command, see below
 ```
@@ -86,7 +86,7 @@ pg_dump shop | wh - -n shop.sql     # the output of a command, see below
 | `-p`, `--password` | Encrypt the tar or zip with a password, which you are prompted for |
 | `-x`, `--exclude PATTERN` | [Leave out](#leaving-things-out) files and folders with this name |
 | `--gitignore` | Leave out `.git` and everything git ignores |
-| `-e`, `--expire` | Link lifetime: `1h`, `2h`, `6h`, `12h` or `24h` |
+| `-e`, `--expire` | Link lifetime in hours: `1`, `2`, `6`, `12` or `24`, the only ones Wormhole allows (`6h` works too) |
 | `-l`, `--limit` | Maximum downloads: `1`, `5`, `10`, `20`, `50` or `100` |
 | `--split` | Split anything over 5.5 GB [without asking](#files-over-55-gb) |
 | `-m`, `--note TEXT` | Add a [note](#notes) for the recipient |
@@ -197,11 +197,12 @@ same password for the files. In a browser it is then a `note.txt.gpg`, which `gp
 ```sh
 wh --list                           # the links that haven't expired, numbered
 wh --delete 2                       # take one back, so nobody can download it any more
-wh --change 2 -e 1h                 # expire 1 hour after it was sent
+wh --change 2 -e 1                  # expire 1 hour after it was sent
 wh --change 2 -l 5                  # allow 5 downloads in all
 ```
 
-`--list` shows the whole link again, so you can still share it if you've lost it. The numbers in
+`--list` shows the whole link again, so you can still share it if you've lost it, even while
+it is still uploading. A file that is split only gets its link at the end, after all the parts. The numbers in
 front go from oldest to newest, and they move up when a link is deleted or expires, so check
 `--list` again before using one later. `--delete` and `--change` also take the link itself, the
 code that `wh` showed when sending, or just the room (the part before the `#`). Split files are
